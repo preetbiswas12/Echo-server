@@ -63,7 +63,10 @@ pub struct JoinToken {
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebhookEvent {
     /// Event creation time, UNIX seconds.
-    #[serde(default, rename = "createdAt")]
+    ///
+    /// LiveKit has been observed sending this either as a JSON number or as a
+    /// decimal string depending on SDK/version, so accept both.
+    #[serde(default, rename = "createdAt", deserialize_with = "lenient_u64")]
     pub created_at: Option<u64>,
     #[serde(default)]
     pub event: String,
@@ -85,6 +88,27 @@ pub struct WebhookParticipant {
     pub identity: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
+}
+
+/// Deserializes an optional integer that may arrive as a JSON number or a
+/// decimal string (LiveKit sends `createdAt` either way).
+fn lenient_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Lenient {
+        Number(u64),
+        String(String),
+        Null,
+    }
+
+    Ok(match Lenient::deserialize(deserializer)? {
+        Lenient::Number(n) => Some(n),
+        Lenient::String(s) => s.parse().ok(),
+        Lenient::Null => None,
+    })
 }
 
 /// Claims for a LiveKit access token.
@@ -577,6 +601,23 @@ mod tests {
                 .and_then(|p| p.identity.as_deref()),
             Some("deadbeef")
         );
+    }
+
+    /// LiveKit sends `createdAt` as a decimal string on some versions; both
+    /// forms must parse (regression: real webhook rejected with
+    /// `invalid type: string "1796667850", expected u64`).
+    #[test]
+    fn webhook_event_parses_string_created_at() {
+        let payload = br#"{
+            "id": "EV_y",
+            "createdAt": "1796667850",
+            "event": "room_started",
+            "room": {"name": "call_abc"}
+        }"#;
+
+        let event: WebhookEvent = serde_json::from_slice(payload).unwrap();
+        assert_eq!(event.event, "room_started");
+        assert_eq!(event.created_at, Some(1796667850));
     }
 
     #[test]
