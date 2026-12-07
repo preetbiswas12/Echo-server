@@ -76,6 +76,24 @@ address = "127.0.0.1" # This makes sure Conduit can only be reached using the re
 # Optional authentication token for the Turso database
 # auth_token = "your-turso-auth-token"
 
+# LiveKit Cloud 1:1 calling. Uncomment the whole section to enable token
+# minting, webhook capture and encrypted call history storage.
+# Media is relayed by LiveKit Cloud with client-side E2EE; this server only
+# handles call metadata. Secrets are best set via CONDUIT_LIVEKIT_* env vars.
+# [global.livekit]
+# # LiveKit project API key and secret (Settings -> Project)
+# api_key = "your-livekit-api-key"
+# api_secret = "your-livekit-api-secret"
+# # LiveKit Cloud websocket URL
+# url = "wss://your-project.livekit.cloud"
+# # 32-byte master key encrypting stored call history, hex-encoded (64 chars),
+# # e.g. from `openssl rand -hex 32`. Env: CONDUIT_LIVEKIT_MASTER_KEY
+# master_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# # Optional: webhook signing pair, only when it differs from the project
+# # credentials (LiveKit Cloud -> Settings -> Webhooks -> Signing API key).
+# # webhook_api_key = "your-webhook-signing-key"
+# # webhook_api_secret = "your-webhook-signing-secret"
+
 [global.well_known]
 # Conduit handles the /.well-known/matrix/* endpoints, making both clients and servers try to access conduit with the host
 # server_name and port 443 by default.

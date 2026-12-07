@@ -6,7 +6,7 @@ use axum::{
     extract::{FromRequestParts, MatchedPath},
     middleware::map_response,
     response::{IntoResponse, Response},
-    routing::{MethodFilter, any, get, on},
+    routing::{MethodFilter, any, get, on, post},
 };
 use axum_server::{Handle as ServerHandle, bind, bind_rustls, tls_rustls::RustlsConfig};
 use conduit::api::{client_server, ruma_wrapper::axum::SupportedAuthScheme, server_server};
@@ -45,7 +45,7 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
-static SUB_TABLES: [&str; 4] = ["well_known", "tls", "media", "turso"]; // Not doing `proxy` cause setting that with env vars would be a pain
+static SUB_TABLES: [&str; 5] = ["well_known", "tls", "media", "turso", "livekit"]; // Not doing `proxy` cause setting that with env vars would be a pain
 
 // Yeah, I know it's terrible, but since it seems the container users dont want syntax like A[B][C]="...",
 // this is what we have to deal with. Also see: https://github.com/SergioBenitez/Figment/issues/12#issuecomment-801449465
@@ -454,6 +454,12 @@ fn routes(config: &Config) -> Router {
         .ruma_route(client_server::get_message_events_route)
         .ruma_route(client_server::search_events_route)
         .ruma_route(client_server::turn_server_route)
+        .ruma_route(client_server::livekit_token_route)
+        .ruma_route(client_server::call_history_route)
+        .route(
+            "/_matrix/client/unstable/org.echoserver.livekit/webhook",
+            post(client_server::livekit_webhook_route),
+        )
         .ruma_route(client_server::send_event_to_device_route)
         .ruma_route(client_server::get_media_config_route)
         .ruma_route(client_server::get_media_config_auth_route)

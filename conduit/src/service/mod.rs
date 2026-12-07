@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 pub mod account_data;
 pub mod admin;
 pub mod appservice;
+pub mod calls;
 pub mod globals;
 pub mod key_backups;
 pub mod media;
@@ -33,6 +34,7 @@ pub struct Services {
     pub users: Arc<users::Service>,
     pub account_data: account_data::Service,
     pub admin: Arc<admin::Service>,
+    pub calls: calls::Service,
     pub globals: globals::Service,
     pub key_backups: key_backups::Service,
     pub media: Arc<media::Service>,
@@ -51,6 +53,7 @@ impl Services {
             + account_data::Data
             + globals::Data
             + key_backups::Data
+            + calls::Data
             + media::Data
             + sending::Data
             + 'static,
@@ -122,6 +125,7 @@ impl Services {
             account_data: account_data::Service { db },
             admin: admin::Service::build(),
             key_backups: key_backups::Service { db },
+            calls: calls::Service { db },
             media: Arc::new(media::Service { db }),
             sending: sending::Service::build(db, &config),
 

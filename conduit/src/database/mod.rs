@@ -190,6 +190,10 @@ pub struct KeyValueDatabase {
     pub(super) backupid_etag: Arc<dyn KvTree>,      // BackupId = UserId + Version(Count)
     pub(super) backupkeyid_backup: Arc<dyn KvTree>, // BackupKeyId = UserId + Version + RoomId + SessionId
 
+    //pub calls: calls::Calls,
+    pub(super) call_rooms: Arc<dyn KvTree>,    // LiveKitRoomName -> CallRouting (plaintext)
+    pub(super) call_history: Arc<dyn KvTree>,  // UserId + !StartedAt + LiveKitRoomName -> encrypted CallRecord
+
     //pub transaction_ids: transaction_ids::TransactionIds,
     pub(super) userdevicetxnid_response: Arc<dyn KvTree>, // Response can be empty (/sendToDevice) or the event id (/send)
     //pub sending: sending::Sending,
@@ -398,6 +402,8 @@ impl KeyValueDatabase {
             backupid_algorithm: builder.open_tree("backupid_algorithm")?,
             backupid_etag: builder.open_tree("backupid_etag")?,
             backupkeyid_backup: builder.open_tree("backupkeyid_backup")?,
+            call_rooms: builder.open_tree("call_rooms")?,
+            call_history: builder.open_tree("call_history")?,
             userdevicetxnid_response: builder.open_tree("userdevicetxnid_response")?,
             servername_educount: builder.open_tree("servername_educount")?,
             servernameevent_data: builder.open_tree("servernameevent_data")?,

@@ -109,6 +109,9 @@ pub struct IncompleteConfig {
     pub turso: Option<TursoConfig>,
 
     #[serde(default)]
+    pub livekit: Option<LiveKitConfig>,
+
+    #[serde(default)]
     pub old_verify_keys:
         BTreeMap<OwnedKeyId<SigningKeyAlgorithm, ServerSigningKeyVersion>, OldVerifyKeyTimestamp>,
     #[serde(default = "default_ignored_keys")]
@@ -168,6 +171,8 @@ pub struct Config {
 
     pub turso: Option<TursoConfig>,
 
+    pub livekit: Option<LiveKitConfig>,
+
     pub old_verify_keys:
         BTreeMap<OwnedKeyId<SigningKeyAlgorithm, ServerSigningKeyVersion>, OldVerifyKey>,
     pub ignored_keys: Vec<Base64>,
@@ -226,6 +231,7 @@ impl TryFrom<IncompleteConfig> for Config {
             turn_ttl,
             turn,
             turso,
+            livekit,
             media,
             rate_limiting,
             emergency_password,
@@ -303,6 +309,10 @@ impl TryFrom<IncompleteConfig> for Config {
             retention: media.retention.into(),
         };
 
+        if let Some(livekit) = livekit.as_ref() {
+            livekit.validate()?;
+        }
+
         let old_verify_keys = old_verify_keys
             .into_iter()
             .map(|(key_id, old_verify_key)| Ok((key_id, old_verify_key.try_into()?)))
@@ -344,6 +354,7 @@ impl TryFrom<IncompleteConfig> for Config {
             ip_address_detection,
             turn,
             turso,
+            livekit,
             media,
             rate_limiting,
             emergency_password,
@@ -415,6 +426,88 @@ pub struct TursoConfig {
     pub url: String,
     #[serde(default)]
     pub auth_token: Option<String>,
+}
+
+/// LiveKit Cloud settings for 1:1 calling.
+///
+/// When this section is present, Echo mints LiveKit access tokens, receives
+/// signed LiveKit Cloud webhooks, and stores encrypted call metadata/history
+/// in the database. Media itself is relayed by LiveKit Cloud with
+/// end-to-end encryption; this server never sees media keys or packets.
+///
+/// Secrets (api_secret, master_key) prefer the environment:
+/// `CONDUIT_LIVEKIT_API_SECRET`, `CONDUIT_LIVEKIT_MASTER_KEY`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct LiveKitConfig {
+    /// LiveKit project API key (used as the JWT `iss` for access tokens).
+    pub api_key: String,
+    /// LiveKit project API secret (HS256 signing key for access tokens).
+    pub api_secret: String,
+    /// LiveKit Cloud websocket URL, e.g. `wss://<project>.livekit.cloud`.
+    pub url: String,
+    /// 32-byte master key, hex-encoded as a 64-character string, used to
+    /// derive the AES-256-GCM keys that encrypt stored call history.
+    #[serde(default = "default_livekit_master_key")]
+    pub master_key: String,
+    /// Webhook signing API key. Falls back to `api_key` when unset.
+    #[serde(default)]
+    pub webhook_api_key: Option<String>,
+    /// Webhook signing API secret. Falls back to `api_secret` when unset.
+    #[serde(default)]
+    pub webhook_api_secret: Option<String>,
+}
+
+fn default_livekit_master_key() -> String {
+    // Like the media master key, this is a secret allowed to be provided
+    // exclusively via the environment. An empty value fails validation.
+    std::env::var("CONDUIT_LIVEKIT_MASTER_KEY").unwrap_or_default()
+}
+
+impl LiveKitConfig {
+    /// Validates the LiveKit settings. The error type matches
+    /// `TryFrom<IncompleteConfig> for Config`.
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.api_key.is_empty() {
+            return Err("The LiveKit config requires an API key: set the CONDUIT_LIVEKIT_API_KEY environment variable (or the `api_key` config key)");
+        }
+
+        if self.api_secret.is_empty() {
+            return Err("The LiveKit config requires an API secret: set the CONDUIT_LIVEKIT_API_SECRET environment variable (or the `api_secret` config key)");
+        }
+
+        if !(self.url.starts_with("ws://") || self.url.starts_with("wss://")) {
+            return Err(
+                "The LiveKit config url must be a ws:// or wss:// websocket URL (e.g. wss://<project>.livekit.cloud)",
+            );
+        }
+
+        if self.master_key.is_empty() {
+            return Err("The LiveKit config requires a master key: set the CONDUIT_LIVEKIT_MASTER_KEY environment variable (or the `master_key` config key) to a 64-character hex string encoding a 32-byte key");
+        }
+
+        match hex::decode(&self.master_key) {
+            Ok(bytes) if bytes.len() == 32 => {}
+            _ => {
+                return Err(
+                    "The LiveKit config master key must be a 64-character hex string encoding a 32-byte key",
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Effective webhook signing key (falls back to the project API key).
+    pub fn webhook_key(&self) -> &str {
+        self.webhook_api_key.as_deref().unwrap_or(&self.api_key)
+    }
+
+    /// Effective webhook signing secret (falls back to the project API secret).
+    pub fn webhook_secret(&self) -> &str {
+        self.webhook_api_secret
+            .as_deref()
+            .unwrap_or(&self.api_secret)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
