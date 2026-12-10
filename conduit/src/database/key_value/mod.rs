@@ -9,6 +9,7 @@ pub(super) mod media;
 mod pusher;
 mod rooms;
 mod sending;
+mod stickers;
 mod transaction_ids;
 mod uiaa;
 mod users;
