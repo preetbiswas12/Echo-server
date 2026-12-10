@@ -592,14 +592,14 @@ impl Config {
             SendReport, PerDay, 5, 20;
             CreateAlias, PerDay, 2, 20;
             MediaDownload, PerHour, 30, 100;
-            MediaCreate, PerMinute, 4, 20;
+            MediaCreate, PerMinute, 240, 480;
         );
         // Same goes for media
         let target_client_media = media_config! {
             ClientMediaConfig;
 
             download: PerMinute, ByteSize::mb(100), ByteSize::mb(50);
-            upload: PerMinute, ByteSize::mb(10), ByteSize::mb(100);
+            upload: PerMinute, ByteSize::mb(100), ByteSize::mb(500);
             fetch: PerMinute, ByteSize::mb(100), ByteSize::mb(50);
         };
 
@@ -651,13 +651,13 @@ impl Config {
                             SendReport, PerHour, 1, 25;
                             CreateAlias, PerHour, 5, 20;
                             MediaDownload, PerMinute, 5, 150;
-                            MediaCreate, PerMinute, 20, 50;
+                            MediaCreate, PerMinute, 240, 480;
                         ),
                         media: media_config! {
                             ClientMediaConfig;
 
                             download: PerMinute, ByteSize::mb(250), ByteSize::mb(100);
-                            upload: PerMinute, ByteSize::mb(50), ByteSize::mb(100);
+                            upload: PerMinute, ByteSize::mb(100), ByteSize::mb(500);
                             fetch: PerMinute, ByteSize::mb(250), ByteSize::mb(100);
                         },
                         additional_fields: Nothing,
