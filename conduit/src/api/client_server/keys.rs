@@ -121,6 +121,7 @@ pub async fn upload_signing_keys_route(
         body,
         sender,
         json_body,
+        ..
     } = body;
 
     let UserOrAppserviceInfo {

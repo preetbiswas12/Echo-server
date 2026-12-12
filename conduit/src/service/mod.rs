@@ -13,6 +13,7 @@ pub mod account_data;
 pub mod admin;
 pub mod appservice;
 pub mod calls;
+pub mod delayed_events;
 pub mod globals;
 pub mod key_backups;
 pub mod media;
@@ -36,6 +37,7 @@ pub struct Services {
     pub account_data: account_data::Service,
     pub admin: Arc<admin::Service>,
     pub calls: calls::Service,
+    pub delayed_events: Arc<delayed_events::Service>,
     pub stickers: stickers::Service,
     pub globals: globals::Service,
     pub key_backups: key_backups::Service,
@@ -129,6 +131,7 @@ impl Services {
             admin: admin::Service::build(),
             key_backups: key_backups::Service { db },
             calls: calls::Service { db },
+            delayed_events: Arc::new(delayed_events::Service::new()),
             stickers: stickers::Service { db },
             media: Arc::new(media::Service { db }),
             sending: sending::Service::build(db, &config),

@@ -17,6 +17,8 @@ use ruma::{
 };
 use tracing::warn;
 
+use super::delayed_events::{delayed_send_response, parse_delay_ms};
+
 /// # `PUT /_matrix/client/r0/rooms/{roomId}/state/{eventType}/{stateKey}`
 ///
 /// Sends a state event into the room.
@@ -27,7 +29,34 @@ use tracing::warn;
 #[conduit_macros::rate_limiting(ClientRestriction::SendEvent)]
 pub async fn send_state_event_for_key_route(
     body: Ruma<send_state_event::v3::Request>,
-) -> Result<send_state_event::v3::Response> {
+) -> Result<RumaResponse<delayed_send_response::Response>> {
+    if let Some(delay_ms) = parse_delay_ms(body.query.as_deref()) {
+        if !services()
+            .rooms
+            .state_cache
+            .is_joined(&body.sender.user_id, &body.room_id)?
+        {
+            return Err(Error::BadRequest(
+                ErrorKind::Forbidden,
+                "You are not joined to this room",
+            ));
+        }
+        let content: Box<serde_json::value::RawValue> =
+            serde_json::from_str(body.body.body.json().get())
+                .map_err(|_| Error::BadRequest(ErrorKind::BadJson, "Invalid JSON body."))?;
+        let delay_id = services().delayed_events.schedule(
+            delay_ms,
+            body.room_id.clone(),
+            body.sender.user_id.clone(),
+            body.sender.device_id.clone(),
+            None,
+            body.event_type.to_string(),
+            Some(body.state_key.clone()),
+            content,
+        );
+        return Ok(delayed_send_response::Response::new_delay_id(delay_id).into());
+    }
+
     let event_id = send_state_event_for_key_helper(
         &body.sender.user_id,
         &body.room_id,
@@ -43,7 +72,7 @@ pub async fn send_state_event_for_key_route(
     .await?;
 
     let event_id = (*event_id).to_owned();
-    Ok(send_state_event::v3::Response { event_id })
+    Ok(delayed_send_response::Response::new_event_id(event_id).into())
 }
 
 /// # `PUT /_matrix/client/r0/rooms/{roomId}/state/{eventType}`
@@ -55,13 +84,40 @@ pub async fn send_state_event_for_key_route(
 /// - If event is new canonical_alias: Rejects if alias is incorrect
 pub async fn send_state_event_for_empty_key_route(
     body: Ruma<send_state_event::v3::Request>,
-) -> Result<RumaResponse<send_state_event::v3::Response>> {
+) -> Result<RumaResponse<delayed_send_response::Response>> {
     // Forbid m.room.encryption if encryption is disabled
     if body.event_type == StateEventType::RoomEncryption && !services().globals.allow_encryption() {
         return Err(Error::BadRequest(
             ErrorKind::Forbidden,
             "Encryption has been disabled",
         ));
+    }
+
+    if let Some(delay_ms) = parse_delay_ms(body.query.as_deref()) {
+        if !services()
+            .rooms
+            .state_cache
+            .is_joined(&body.sender.user_id, &body.room_id)?
+        {
+            return Err(Error::BadRequest(
+                ErrorKind::Forbidden,
+                "You are not joined to this room",
+            ));
+        }
+        let content: Box<serde_json::value::RawValue> =
+            serde_json::from_str(body.body.body.json().get())
+                .map_err(|_| Error::BadRequest(ErrorKind::BadJson, "Invalid JSON body."))?;
+        let delay_id = services().delayed_events.schedule(
+            delay_ms,
+            body.room_id.clone(),
+            body.sender.user_id.clone(),
+            body.sender.device_id.clone(),
+            None,
+            body.event_type.to_string(),
+            Some(body.state_key.clone()),
+            content,
+        );
+        return Ok(delayed_send_response::Response::new_delay_id(delay_id).into());
     }
 
     let event_id = send_state_event_for_key_helper(
@@ -79,7 +135,7 @@ pub async fn send_state_event_for_empty_key_route(
     .await?;
 
     let event_id = (*event_id).to_owned();
-    Ok(send_state_event::v3::Response { event_id }.into())
+    Ok(delayed_send_response::Response::new_event_id(event_id).into())
 }
 
 /// # `GET /_matrix/client/r0/rooms/{roomid}/state`

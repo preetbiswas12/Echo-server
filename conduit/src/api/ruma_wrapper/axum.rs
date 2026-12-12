@@ -494,6 +494,8 @@ where
 
         let path_params: Path<Vec<String>> = parts.extract().await?;
 
+        let query_string = parts.uri.query().map(str::to_owned);
+
         let mut http_request = Request::builder().uri(parts.uri).method(parts.method);
         *http_request.headers_mut().unwrap() = parts.headers;
 
@@ -519,6 +521,7 @@ where
             body,
             sender,
             json_body,
+            query: query_string,
         })
     }
 }

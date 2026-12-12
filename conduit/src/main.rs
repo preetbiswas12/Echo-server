@@ -69,36 +69,33 @@ async fn main() {
     if let Some(config_path) = Env::var("CONDUIT_CONFIG").filter(|p| !p.trim().is_empty()) {
         raw_config = raw_config.merge(Toml::file(config_path).nested());
     }
-    let raw_config = raw_config
-        .merge(Env::prefixed("CONDUIT_").global().map(|k| {
-            let mut key: Uncased = k.into();
+    let raw_config = raw_config.merge(Env::prefixed("CONDUIT_").global().map(|k| {
+        let mut key: Uncased = k.into();
 
-            'outer: for table in SUB_TABLES {
-                if k.starts_with(&(table.to_owned() + "_")) {
-                    for sub_table in SUB_SUB_TABLES {
-                        if k.starts_with(&(table.to_owned() + "_" + sub_table + "_")) {
-                            key = Uncased::from(
-                                table.to_owned()
-                                    + "."
-                                    + sub_table
-                                    + "."
-                                    + k[table.len() + 1 + sub_table.len() + 1..k.len()].as_str(),
-                            );
+        'outer: for table in SUB_TABLES {
+            if k.starts_with(&(table.to_owned() + "_")) {
+                for sub_table in SUB_SUB_TABLES {
+                    if k.starts_with(&(table.to_owned() + "_" + sub_table + "_")) {
+                        key = Uncased::from(
+                            table.to_owned()
+                                + "."
+                                + sub_table
+                                + "."
+                                + k[table.len() + 1 + sub_table.len() + 1..k.len()].as_str(),
+                        );
 
-                            break 'outer;
-                        }
+                        break 'outer;
                     }
-
-                    key = Uncased::from(
-                        table.to_owned() + "." + k[table.len() + 1..k.len()].as_str(),
-                    );
-
-                    break;
                 }
-            }
 
-            key
-        }));
+                key = Uncased::from(table.to_owned() + "." + k[table.len() + 1..k.len()].as_str());
+
+                break;
+            }
+        }
+
+        key
+    }));
 
     let config = match raw_config.extract::<Config>() {
         Ok(s) => s,
@@ -306,14 +303,12 @@ async fn spawn_task(
     if services().globals.shutdown.load(atomic::Ordering::Relaxed) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    tokio::spawn(next.run(req))
-        .await
-        .map_err(|error| {
-            // JoinError carries the panic location; log it so the handler that
-            // crashed is visible in the logs next to the tower-http 500 line.
-            error!(?error, "Request task panicked");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })
+    tokio::spawn(next.run(req)).await.map_err(|error| {
+        // JoinError carries the panic location; log it so the handler that
+        // crashed is visible in the logs next to the tower-http 500 line.
+        error!(?error, "Request task panicked");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 async fn unrecognized_method(
@@ -338,7 +333,7 @@ async fn unrecognized_method(
 }
 
 fn routes(config: &Config) -> Router {
-    let router = Router::new()
+    let mut router = Router::new()
         .ruma_route(client_server::ping_appservice_route)
         .ruma_route(client_server::get_supported_versions_route)
         .ruma_route(client_server::get_register_available_route)
@@ -421,8 +416,6 @@ fn routes(config: &Config) -> Router {
         .ruma_route(client_server::search_users_route)
         .ruma_route(client_server::get_member_events_route)
         .ruma_route(client_server::get_protocols_route)
-        .ruma_route(client_server::send_message_event_route)
-        .ruma_route(client_server::send_state_event_for_key_route)
         .ruma_route(client_server::get_state_events_route)
         .ruma_route(client_server::get_state_event_for_key_route)
         // Ruma doesn't have support for multiple paths for a single endpoint yet, and these routes
@@ -455,6 +448,8 @@ fn routes(config: &Config) -> Router {
         .ruma_route(client_server::search_events_route)
         .ruma_route(client_server::turn_server_route)
         .ruma_route(client_server::livekit_token_route)
+        .ruma_route(client_server::update_delayed_event_route)
+        .ruma_route(client_server::update_delayed_event_msc4140_route)
         .ruma_route(client_server::call_history_route)
         .route(
             "/_matrix/client/unstable/org.echoserver.livekit/webhook",
@@ -506,6 +501,24 @@ fn routes(config: &Config) -> Router {
         )
         .route("/", get(it_works))
         .fallback(not_found);
+
+    for path in
+        <ruma::api::client::message::send_message_event::v3::Request as Metadata>::PATH_BUILDER
+            .all_paths()
+    {
+        router = router.route(
+            path,
+            axum::routing::put(client_server::send_message_event_route),
+        );
+    }
+    for path in <ruma::api::client::state::send_state_event::v3::Request as Metadata>::PATH_BUILDER
+        .all_paths()
+    {
+        router = router.route(
+            path,
+            axum::routing::put(client_server::send_state_event_for_key_route),
+        );
+    }
 
     if config.allow_federation {
         router

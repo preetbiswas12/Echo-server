@@ -191,8 +191,8 @@ pub struct KeyValueDatabase {
     pub(super) backupkeyid_backup: Arc<dyn KvTree>, // BackupKeyId = UserId + Version + RoomId + SessionId
 
     //pub calls: calls::Calls,
-    pub(super) call_rooms: Arc<dyn KvTree>,    // LiveKitRoomName -> CallRouting (plaintext)
-    pub(super) call_history: Arc<dyn KvTree>,  // UserId + !StartedAt + LiveKitRoomName -> encrypted CallRecord
+    pub(super) call_rooms: Arc<dyn KvTree>, // LiveKitRoomName -> CallRouting (plaintext)
+    pub(super) call_history: Arc<dyn KvTree>, // UserId + !StartedAt + LiveKitRoomName -> encrypted CallRecord
 
     //pub stickers: stickers::StickerPacks,
     pub(super) sticker_packs: Arc<dyn KvTree>, // PackId -> StickerPack (plaintext metadata)
@@ -449,6 +449,14 @@ impl KeyValueDatabase {
 
         // This is the first and only time we initialize the SERVICE static
         *SERVICES.write().unwrap() = Some(Box::leak(services_raw));
+
+        // Fire delayed events (MSC4147) as they come due.
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                services().delayed_events.fire_due().await;
+            }
+        });
 
         // Matrix resource ownership is based on the server name; changing it
         // requires recreating the database from scratch.

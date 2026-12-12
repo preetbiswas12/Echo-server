@@ -18,6 +18,7 @@ where
     pub sender: <T::Authentication as SupportedAuthScheme>::SenderInfo,
     // This is None when body is not a valid string
     pub json_body: Option<CanonicalJsonValue>,
+    pub query: Option<String>,
 }
 
 impl<T> Deref for Ruma<T>

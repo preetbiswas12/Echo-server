@@ -330,6 +330,7 @@ pub async fn change_password_route(
         body,
         sender,
         json_body,
+        ..
     } = body;
 
     let OptionalAuthSenderInfo::Some(UserOrAppserviceInfo {
@@ -443,6 +444,7 @@ pub async fn deactivate_route(
         body,
         sender,
         json_body,
+        ..
     } = body;
 
     let OptionalAuthSenderInfo::Some(UserOrAppserviceInfo {

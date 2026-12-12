@@ -74,6 +74,7 @@ pub async fn delete_device_route(
         body,
         sender,
         json_body,
+        ..
     } = body;
 
     let UserOrAppserviceInfo {
@@ -144,6 +145,7 @@ pub async fn delete_devices_route(
         body,
         sender,
         json_body,
+        ..
     } = body;
 
     let UserOrAppserviceInfo {

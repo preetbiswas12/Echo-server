@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result, Ruma,
+    Error, Result, Ruma, RumaResponse,
     api::UserOrAppserviceInfo,
     service::{pdu::PduBuilder, rooms::timeline::PduCount},
     services, utils,
@@ -16,6 +16,8 @@ use std::{
     sync::Arc,
 };
 
+use super::delayed_events::{delayed_send_response, parse_delay_ms};
+
 /// # `PUT /_matrix/client/r0/rooms/{roomId}/send/{eventType}/{txnId}`
 ///
 /// Send a message event into the room.
@@ -26,8 +28,13 @@ use std::{
 #[conduit_macros::rate_limiting(ClientRestriction::SendEvent)]
 pub async fn send_message_event_route(
     body: Ruma<send_message_event::v3::Request>,
-) -> Result<send_message_event::v3::Response> {
-    let Ruma { body, sender, .. } = body;
+) -> Result<RumaResponse<delayed_send_response::Response>> {
+    let Ruma {
+        body,
+        sender,
+        query,
+        ..
+    } = body;
 
     let UserOrAppserviceInfo {
         user_id: sender_user,
@@ -75,7 +82,34 @@ pub async fn send_message_event_route(
             .map_err(|_| Error::bad_database("Invalid txnid bytes in database."))?
             .try_into()
             .map_err(|_| Error::bad_database("Invalid event id in txnid data."))?;
-        return Ok(send_message_event::v3::Response { event_id });
+        return Ok(delayed_send_response::Response::new_event_id(event_id).into());
+    }
+
+    if let Some(delay_ms) = parse_delay_ms(query.as_deref()) {
+        if !services()
+            .rooms
+            .state_cache
+            .is_joined(&sender_user, &body.room_id)?
+        {
+            return Err(Error::BadRequest(
+                ErrorKind::Forbidden,
+                "You are not joined to this room",
+            ));
+        }
+        let content: Box<serde_json::value::RawValue> =
+            serde_json::from_str(body.body.json().get())
+                .map_err(|_| Error::BadRequest(ErrorKind::BadJson, "Invalid JSON body."))?;
+        let delay_id = services().delayed_events.schedule(
+            delay_ms,
+            body.room_id.clone(),
+            sender_user.clone(),
+            sender_device.clone(),
+            Some(body.txn_id.clone()),
+            body.event_type.to_string(),
+            None,
+            content,
+        );
+        return Ok(delayed_send_response::Response::new_delay_id(delay_id).into());
     }
 
     let mut unsigned = BTreeMap::new();
@@ -113,9 +147,7 @@ pub async fn send_message_event_route(
 
     drop(state_lock);
 
-    Ok(send_message_event::v3::Response::new(
-        (*event_id).to_owned(),
-    ))
+    Ok(delayed_send_response::Response::new_event_id((*event_id).to_owned()).into())
 }
 
 /// # `GET /_matrix/client/r0/rooms/{roomId}/messages`
