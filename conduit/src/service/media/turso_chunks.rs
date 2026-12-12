@@ -34,7 +34,8 @@ use conduit_config::{TursoConfig, TursoMediaBackend};
 use crate::{Error, Result};
 
 use crate::database::abstraction::turso::{
-    ConnPool, block_on, transactional_batch_with_retry, with_busy_retry,
+    ConnPool, block_on, is_connection_error, transactional_batch_with_retry, with_busy_retry,
+    with_fresh_conn_retry,
 };
 
 /// HKDF info string binding derived keys to the Echo media chunk format.
@@ -70,8 +71,9 @@ impl TursoChunkStore {
                 )
             })?;
 
-        let chunk_size = usize::try_from(media.chunk_size.0)
-            .map_err(|_| Error::TursoMedia("the configured media chunk size is too large".to_owned()))?;
+        let chunk_size = usize::try_from(media.chunk_size.0).map_err(|_| {
+            Error::TursoMedia("the configured media chunk size is too large".to_owned())
+        })?;
 
         if chunk_size == 0 {
             return Err(Error::TursoMedia(
@@ -148,107 +150,116 @@ impl TursoChunkStore {
         let file_sha256 = sha256_from_id(file_id)?;
         let file_key = derive_file_key(&self.master_key, &file_sha256);
 
-        let conn = self.connect().await?;
+        with_fresh_conn_retry(&self.pool, |conn| {
+            let file_id = file_id.to_owned();
+            let file_key = file_key;
+            let file_sha256 = file_sha256;
+            async move {
+                let mut cursor = conn
+                    .query(
+                        "SELECT chunk_index, chunk_data, chunk_hash FROM media_chunks WHERE file_id = ?1 ORDER BY chunk_index ASC",
+                        libsql::params![file_id.clone()],
+                    )
+                    .await
+                    .map_err(|e| Error::LibSql(e.to_string()))?;
 
-        let mut cursor = conn
-            .query(
-                "SELECT chunk_index, chunk_data, chunk_hash FROM media_chunks WHERE file_id = ?1 ORDER BY chunk_index ASC",
-                libsql::params![file_id],
-            )
-            .await
-            .map_err(|e| Error::LibSql(e.to_string()))?;
+                let mut file = Vec::new();
+                let mut expected_index = 0i64;
 
-        let mut file = Vec::new();
-        let mut expected_index = 0i64;
+                while let Some(row) = cursor
+                    .next()
+                    .await
+                    .map_err(|e| Error::LibSql(e.to_string()))?
+                {
+                    let index: i64 = row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
 
-        while let Some(row) = cursor
-            .next()
-            .await
-            .map_err(|e| Error::LibSql(e.to_string()))?
-        {
-            let index: i64 = row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
+                    if index != expected_index {
+                        return Err(Error::TursoMedia(format!(
+                            "media file \"{file_id}\" is missing chunk {expected_index}"
+                        )));
+                    }
 
-            if index != expected_index {
-                return Err(Error::TursoMedia(format!(
-                    "media file \"{file_id}\" is missing chunk {expected_index}"
-                )));
+                    let chunk: Vec<u8> = row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
+                    let stored_hash: Option<Vec<u8>> =
+                        row.get(2).map_err(|e| Error::LibSql(e.to_string()))?;
+
+                    let Some(stored_hash) = stored_hash else {
+                        return Err(Error::TursoMedia(format!(
+                            "media file \"{file_id}\" chunk {index} has no stored hash"
+                        )));
+                    };
+
+                    if chunk_hash(&chunk).as_slice() != stored_hash.as_slice() {
+                        return Err(Error::TursoMedia(format!(
+                            "media file \"{file_id}\" chunk {index} hash mismatch"
+                        )));
+                    }
+
+                    file.extend_from_slice(&decrypt_chunk(&file_key, &chunk)?);
+                    expected_index += 1;
+                }
+
+                if expected_index == 0 {
+                    return Err(Error::BadRequest(ErrorKind::NotFound, "File does not exist"));
+                }
+
+                if Sha256::digest(&file).as_slice() != file_sha256.as_slice() {
+                    return Err(Error::TursoMedia(format!(
+                        "media file \"{file_id}\" failed full-file hash verification"
+                    )));
+                }
+
+                Ok(file)
             }
-
-            let chunk: Vec<u8> = row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
-            let stored_hash: Option<Vec<u8>> =
-                row.get(2).map_err(|e| Error::LibSql(e.to_string()))?;
-
-            let Some(stored_hash) = stored_hash else {
-                return Err(Error::TursoMedia(format!(
-                    "media file \"{file_id}\" chunk {index} has no stored hash"
-                )));
-            };
-
-            if chunk_hash(&chunk).as_slice() != stored_hash.as_slice() {
-                return Err(Error::TursoMedia(format!(
-                    "media file \"{file_id}\" chunk {index} hash mismatch"
-                )));
-            }
-
-            file.extend_from_slice(&decrypt_chunk(&file_key, &chunk)?);
-            expected_index += 1;
-        }
-
-        if expected_index == 0 {
-            return Err(Error::BadRequest(ErrorKind::NotFound, "File does not exist"));
-        }
-
-        if Sha256::digest(&file).as_slice() != file_sha256.as_slice() {
-            return Err(Error::TursoMedia(format!(
-                "media file \"{file_id}\" failed full-file hash verification"
-            )));
-        }
-
-        self.pool.release(conn);
-        Ok(file)
+        })
+        .await
     }
 
     /// Returns the stored `(chunk_index, chunk_hash)` pairs for `file_id`,
     /// without transferring any chunk contents.
     pub async fn chunk_hashes(&self, file_id: &str) -> Result<Vec<(u64, Vec<u8>)>> {
-        let conn = self.connect().await?;
+        with_fresh_conn_retry(&self.pool, |conn| {
+            let file_id = file_id.to_owned();
+            async move {
+                let mut cursor = conn
+                    .query(
+                        "SELECT chunk_index, chunk_hash FROM media_chunks WHERE file_id = ?1 ORDER BY chunk_index ASC",
+                        libsql::params![file_id.clone()],
+                    )
+                    .await
+                    .map_err(|e| Error::LibSql(e.to_string()))?;
 
-        let mut cursor = conn
-            .query(
-                "SELECT chunk_index, chunk_hash FROM media_chunks WHERE file_id = ?1 ORDER BY chunk_index ASC",
-                libsql::params![file_id],
-            )
-            .await
-            .map_err(|e| Error::LibSql(e.to_string()))?;
+                let mut hashes = Vec::new();
 
-        let mut hashes = Vec::new();
+                while let Some(row) = cursor
+                    .next()
+                    .await
+                    .map_err(|e| Error::LibSql(e.to_string()))?
+                {
+                    let index: i64 = row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
 
-        while let Some(row) = cursor
-            .next()
-            .await
-            .map_err(|e| Error::LibSql(e.to_string()))?
-        {
-            let index: i64 = row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
+                    if index < 0 {
+                        return Err(Error::TursoMedia(format!(
+                            "media file \"{file_id}\" has a negative chunk index"
+                        )));
+                    }
 
-            if index < 0 {
-                return Err(Error::TursoMedia(format!(
-                    "media file \"{file_id}\" has a negative chunk index"
-                )));
+                    let hash: Option<Vec<u8>> =
+                        row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
+
+                    let Some(hash) = hash else {
+                        return Err(Error::TursoMedia(format!(
+                            "media file \"{file_id}\" chunk {index} has no stored hash"
+                        )));
+                    };
+
+                    hashes.push((index as u64, hash));
+                }
+
+                Ok(hashes)
             }
-
-            let hash: Option<Vec<u8>> = row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
-
-            let Some(hash) = hash else {
-                return Err(Error::TursoMedia(format!(
-                    "media file \"{file_id}\" chunk {index} has no stored hash"
-                )));
-            };
-
-            hashes.push((index as u64, hash));
-        }
-
-        self.pool.release(conn);
-        Ok(hashes)
+        })
+        .await
     }
 
     /// Deletes the chunks of the given files (sha256 hexes) from the database.
@@ -260,37 +271,41 @@ impl TursoChunkStore {
             return Ok(Vec::new());
         }
 
-        let conn = self.connect().await?;
-        let mut errors = Vec::new();
+        let file_ids = file_ids.to_vec();
+        with_fresh_conn_retry(&self.pool, |conn| {
+            let file_ids = file_ids.clone();
+            async move {
+                let mut errors = Vec::new();
 
-        for file_id in file_ids {
-            if let Err(e) = with_busy_retry(|| {
-                let conn = conn.clone();
-                let sql = "DELETE FROM media_chunks WHERE file_id = ?1".to_owned();
-                let file_id = file_id.clone();
-                async move {
-                    conn.execute(&sql, libsql::params![file_id])
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| Error::LibSql(e.to_string()))
+                for file_id in &file_ids {
+                    let result = with_busy_retry(|| {
+                        let conn = conn.clone();
+                        let sql = "DELETE FROM media_chunks WHERE file_id = ?1".to_owned();
+                        let file_id = file_id.clone();
+                        async move {
+                            conn.execute(&sql, libsql::params![file_id])
+                                .await
+                                .map(|_| ())
+                                .map_err(|e| Error::LibSql(e.to_string()))
+                        }
+                    })
+                    .await;
+                    match result {
+                        Ok(()) => {}
+                        // A dead connection poisons every remaining delete in
+                        // the loop; fail the attempt so the caller retries the
+                        // whole (idempotent) loop on a fresh connection.
+                        Err(e) if is_connection_error(&e) => return Err(e),
+                        Err(e) => errors.push(Error::LibSql(format!(
+                            "failed to delete the media chunks of \"{file_id}\": {e}"
+                        ))),
+                    }
                 }
-            })
-            .await
-            {
-                errors.push(Error::LibSql(format!(
-                    "failed to delete the media chunks of \"{file_id}\": {e}"
-                )));
+
+                Ok(errors)
             }
-        }
-
-        self.pool.release(conn);
-        Ok(errors)
-    }
-
-    /// Checks a connection out of the pool. Connections are cheap handles over
-    /// persistent HTTP clients, so this costs no round-trips.
-    async fn connect(&self) -> Result<libsql::Connection> {
-        self.pool.acquire()
+        })
+        .await
     }
 }
 

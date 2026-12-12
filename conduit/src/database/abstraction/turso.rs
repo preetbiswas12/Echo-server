@@ -7,11 +7,22 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::error;
 
 type TupleOfBytes = (Vec<u8>, Vec<u8>);
+
+/// How long a pooled connection may sit idle before it is considered stale.
+///
+/// Turso closes the Hrana stream of connections that sit idle for too long;
+/// the next statement on such a connection then fails with `stream not found`.
+/// Discarding connections that have been idle past this window trades an
+/// occasional fresh connect for not failing user requests with that error.
+const MAX_IDLE: Duration = Duration::from_secs(30);
+
+/// Upper bound on connections kept in the pool.
+const MAX_POOLED: usize = 16;
 
 /// A pool of long-lived remote connections.
 ///
@@ -21,9 +32,13 @@ type TupleOfBytes = (Vec<u8>, Vec<u8>);
 /// handshake to the remote database each time. Checking a small set of
 /// persistent connections out per operation instead amortizes that setup:
 /// every statement a pooled connection runs reuses its warm HTTPS connection.
+///
+/// Pooled connections carry the time they were returned (`idle_since`) so
+/// [`ConnPool::acquire`] can discard ones that sat idle long enough for
+/// Turso to have closed their stream server-side (see [`MAX_IDLE`]).
 pub(crate) struct ConnPool {
     db: Arc<libsql::Database>,
-    conns: Mutex<Vec<libsql::Connection>>,
+    conns: Mutex<Vec<(Instant, libsql::Connection)>>,
 }
 
 impl ConnPool {
@@ -34,21 +49,41 @@ impl ConnPool {
         }
     }
 
-    /// Checks a connection out of the pool, creating one if the pool is empty.
+    /// Checks a connection out of the pool, creating one if the pool is empty
+    /// or every pooled connection has been idle too long.
     ///
     /// Callers must hand the connection back with [`ConnPool::release`] when
     /// the operation succeeded. On error the connection is simply dropped, so
     /// a session the server may have killed is never reused.
     pub(crate) fn acquire(&self) -> Result<libsql::Connection> {
-        if let Some(conn) = self.conns.lock().unwrap().pop() {
-            return Ok(conn);
+        {
+            let mut conns = self.conns.lock().unwrap();
+            while let Some((idle_since, conn)) = conns.pop() {
+                if idle_since.elapsed() <= MAX_IDLE {
+                    return Ok(conn);
+                }
+                // Idle too long: Turso has likely closed this connection's
+                // Hrana stream server-side. Drop it and keep looking; entries
+                // below it in the stack have been idle even longer.
+            }
         }
         self.db.connect().map_err(|e| Error::LibSql(e.to_string()))
     }
 
-    /// Returns a healthy connection to the pool.
+    /// Returns a healthy connection to the pool. Excess connections beyond
+    /// [`MAX_POOLED`] are dropped instead of being kept around.
     pub(crate) fn release(&self, conn: libsql::Connection) {
-        self.conns.lock().unwrap().push(conn);
+        let mut conns = self.conns.lock().unwrap();
+        if conns.len() < MAX_POOLED {
+            conns.push((Instant::now(), conn));
+        }
+    }
+
+    /// Drops every pooled connection. Used when Turso reports a dead stream:
+    /// connections that sat idle side by side in the pool are almost
+    /// certainly all stale, so keeping any of them would just fail again.
+    pub(crate) fn discard_all(&self) {
+        self.conns.lock().unwrap().clear();
     }
 }
 
@@ -140,13 +175,20 @@ fn is_busy_error(e: &Error) -> bool {
 
 /// Matches connection-level failures of pooled remote connections, e.g. when
 /// Turso closes the underlying Hrana stream of a connection that sat idle in
-/// the pool (`stream not found`). These are worth retrying once on a
-/// brand-new connection instead of failing the statement.
-fn is_connection_error(e: &Error) -> bool {
+/// the pool (`stream not found`). These are worth retrying on a brand-new
+/// connection instead of failing the statement.
+pub(crate) fn is_connection_error(e: &Error) -> bool {
     let s = e.to_string().to_lowercase();
     s.contains("stream not found")
         || s.contains("problem with the connection")
         || s.contains("error sending request")
+}
+
+/// Matches the specific failure of using a connection whose Hrana stream
+/// Turso has already closed. Every other pooled connection that sat idle
+/// next to it is almost certainly stale too, so the whole pool is dropped.
+fn is_stream_gone(e: &Error) -> bool {
+    e.to_string().to_lowercase().contains("stream not found")
 }
 
 /// How many times a database statement is retried while the remote database
@@ -190,6 +232,50 @@ where
     Err(last_err.expect("busy loop always records the last error"))
 }
 
+/// How many times an operation is retried on a fresh connection after a
+/// connection-level failure.
+const CONN_RETRIES: usize = 3;
+
+/// Runs `f` with a pooled connection, retrying on a fresh connection when the
+/// operation fails with a connection-level error (e.g. Turso closed the Hrana
+/// stream of a connection that sat idle in the pool).
+///
+/// A connection that fails this way is dropped, never returned to the pool; if
+/// Turso reports a dead stream, every other pooled connection is discarded too
+/// since they sat idle side by side and are almost certainly stale as well.
+/// Non-connection errors are returned immediately (and likewise drop the
+/// connection, matching the previous behaviour of the call sites).
+pub(crate) async fn with_fresh_conn_retry<F, Fut, T>(pool: &ConnPool, mut f: F) -> Result<T>
+where
+    F: FnMut(libsql::Connection) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut last_err = None;
+
+    for attempt in 0..CONN_RETRIES {
+        let conn = pool.acquire()?;
+        match f(conn.clone()).await {
+            Ok(value) => {
+                pool.release(conn);
+                return Ok(value);
+            }
+            Err(e) if is_connection_error(&e) => {
+                if is_stream_gone(&e) {
+                    pool.discard_all();
+                }
+                error!("turso: connection failed ({e}); retrying on a fresh connection");
+                last_err = Some(e);
+                if attempt + 1 < CONN_RETRIES {
+                    tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(last_err.expect("connection retry loop always records the last error"))
+}
+
 /// Executes a single statement, waiting out remote write-lock contention.
 async fn exec_with_retry(
     conn: &libsql::Connection,
@@ -219,35 +305,19 @@ async fn exec_changed_with_retry(
     .await
 }
 
-/// Runs a read that buffers every row into memory, retrying once on a fresh
+/// Runs a read that buffers every row into memory, retrying on a fresh
 /// connection if the pooled connection turned out to be dead (e.g. Turso
 /// closed the Hrana stream of a connection that sat idle in the pool).
 ///
 /// Without the retry, a stale connection turned a transient failure into an
 /// empty result, which callers misread as missing data (rooms suddenly
 /// "without" a create event, admin notices panicking, and so on).
-async fn buffered_select_with_retry<F, Fut>(pool: &ConnPool, mut run: F) -> Result<Vec<TupleOfBytes>>
+async fn buffered_select_with_retry<F, Fut>(pool: &ConnPool, run: F) -> Result<Vec<TupleOfBytes>>
 where
     F: FnMut(libsql::Connection) -> Fut,
     Fut: Future<Output = Result<Vec<TupleOfBytes>>>,
 {
-    let mut retried = false;
-    loop {
-        let conn = pool.acquire()?;
-        match run(conn.clone()).await {
-            Ok(rows) => {
-                pool.release(conn);
-                return Ok(rows);
-            }
-            Err(e) if !retried && is_connection_error(&e) => {
-                // Drop the dead connection instead of releasing it, then
-                // start the read over on a brand-new one.
-                retried = true;
-                error!("turso: pooled connection was stale ({e}); retrying on a fresh connection");
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    with_fresh_conn_retry(pool, run).await
 }
 
 /// Builds a SQLite blob literal (`X'ABCD..'`) for inlining raw bytes into
@@ -293,10 +363,7 @@ pub(crate) fn inline_sql_groups(
 /// write-lock contention. Each attempt checks out a pooled connection; a failed
 /// attempt drops its connection, so a stream that was left holding an open,
 /// but lock-free, transaction after a failed attempt is never reused.
-pub(crate) async fn transactional_batch_with_retry(
-    pool: Arc<ConnPool>,
-    sql: String,
-) -> Result<()> {
+pub(crate) async fn transactional_batch_with_retry(pool: Arc<ConnPool>, sql: String) -> Result<()> {
     with_busy_retry(|| {
         let pool = pool.clone();
         let sql = sql.clone();
@@ -397,25 +464,32 @@ impl KvTree for TursoTable {
         let key = key.to_vec();
 
         block_on(async move {
-            let conn = pool.acquire()?;
-            let mut cursor = conn
-                .query(
-                    &format!("SELECT value FROM {} WHERE key = ?1", name),
-                    libsql::params![key],
-                )
-                .await
-                .map_err(|e| Error::LibSql(e.to_string()))?;
-            let value = match cursor.next().await.map_err(|e| Error::LibSql(e.to_string()))? {
-                Some(row) => {
-                    let value: Vec<u8> = row
-                        .get(0)
+            with_fresh_conn_retry(&pool, |conn| {
+                let name = name.clone();
+                let key = key.clone();
+                async move {
+                    let mut cursor = conn
+                        .query(
+                            &format!("SELECT value FROM {} WHERE key = ?1", name),
+                            libsql::params![key],
+                        )
+                        .await
                         .map_err(|e| Error::LibSql(e.to_string()))?;
-                    Some(value)
+                    match cursor
+                        .next()
+                        .await
+                        .map_err(|e| Error::LibSql(e.to_string()))?
+                    {
+                        Some(row) => {
+                            let value: Vec<u8> =
+                                row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
+                            Ok(Some(value))
+                        }
+                        None => Ok(None),
+                    }
                 }
-                None => None,
-            };
-            pool.release(conn);
-            Ok(value)
+            })
+            .await
         })
     }
 
@@ -424,23 +498,29 @@ impl KvTree for TursoTable {
         let pool = self.pool.clone();
         let key = key.to_vec();
         let value = value.to_vec();
+        let wake_key = key.clone();
 
         block_on(async move {
-            let conn = pool.acquire()?;
-            let sql = format!("INSERT OR REPLACE INTO {} (key, value) VALUES (?1, ?2)", name);
-            let result = exec_with_retry(&conn, &sql, vec![key.clone().into(), value.into()]).await;
-            if result.is_ok() {
-                pool.release(conn);
-                self.watchers.wake(&key);
-            }
-            result
-        })
+            with_fresh_conn_retry(&pool, |conn| {
+                let name = name.clone();
+                let key = key.clone();
+                let value = value.clone();
+                async move {
+                    let sql = format!(
+                        "INSERT OR REPLACE INTO {} (key, value) VALUES (?1, ?2)",
+                        name
+                    );
+                    exec_with_retry(&conn, &sql, vec![key.into(), value.into()]).await
+                }
+            })
+            .await
+        })?;
+
+        self.watchers.wake(&wake_key);
+        Ok(())
     }
 
-    fn insert_batch<'a>(
-        &self,
-        iter: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>,
-    ) -> Result<()> {
+    fn insert_batch<'a>(&self, iter: &mut dyn Iterator<Item = (Vec<u8>, Vec<u8>)>) -> Result<()> {
         let name = self.name.clone();
         let pool = self.pool.clone();
         let pairs: Vec<(Vec<u8>, Vec<u8>)> = iter.collect();
@@ -483,13 +563,15 @@ impl KvTree for TursoTable {
         let key = key.to_vec();
 
         block_on(async move {
-            let conn = pool.acquire()?;
-            let sql = format!("DELETE FROM {} WHERE key = ?1", name);
-            let result = exec_with_retry(&conn, &sql, vec![key.into()]).await;
-            if result.is_ok() {
-                pool.release(conn);
-            }
-            result
+            with_fresh_conn_retry(&pool, |conn| {
+                let name = name.clone();
+                let key = key.clone();
+                async move {
+                    let sql = format!("DELETE FROM {} WHERE key = ?1", name);
+                    exec_with_retry(&conn, &sql, vec![key.into()]).await
+                }
+            })
+            .await
         })
     }
 
@@ -515,12 +597,9 @@ impl KvTree for TursoTable {
                         .await
                         .map_err(|e| Error::LibSql(e.to_string()))?
                     {
-                        let key: Vec<u8> = row
-                            .get(0)
-                            .map_err(|e| Error::LibSql(e.to_string()))?;
-                        let value: Vec<u8> = row
-                            .get(1)
-                            .map_err(|e| Error::LibSql(e.to_string()))?;
+                        let key: Vec<u8> = row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
+                        let value: Vec<u8> =
+                            row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
                         rows.push((key, value));
                     }
                     Ok(rows)
@@ -552,13 +631,9 @@ impl KvTree for TursoTable {
 
         let rows = block_on(async move {
             let sql = if backwards {
-                format!(
-                    "SELECT key, value FROM {name} WHERE key <= ?1 ORDER BY key DESC",
-                )
+                format!("SELECT key, value FROM {name} WHERE key <= ?1 ORDER BY key DESC",)
             } else {
-                format!(
-                    "SELECT key, value FROM {name} WHERE key >= ?1 ORDER BY key ASC",
-                )
+                format!("SELECT key, value FROM {name} WHERE key >= ?1 ORDER BY key ASC",)
             };
 
             buffered_select_with_retry(&pool, |conn| {
@@ -575,12 +650,9 @@ impl KvTree for TursoTable {
                         .await
                         .map_err(|e| Error::LibSql(e.to_string()))?
                     {
-                        let key: Vec<u8> = row
-                            .get(0)
-                            .map_err(|e| Error::LibSql(e.to_string()))?;
-                        let value: Vec<u8> = row
-                            .get(1)
-                            .map_err(|e| Error::LibSql(e.to_string()))?;
+                        let key: Vec<u8> = row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
+                        let value: Vec<u8> =
+                            row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
                         rows.push((key, value));
                     }
                     Ok(rows)
@@ -602,84 +674,88 @@ impl KvTree for TursoTable {
         let name = self.name.clone();
         let pool = self.pool.clone();
         let key = key.to_vec();
+        let wake_key = key.clone();
 
-        block_on(async move {
-            let conn = pool.acquire()?;
-            let sql_select = format!("SELECT value FROM {} WHERE key = ?1", name);
-            let sql_cas = format!(
-                "INSERT INTO {} (key, value) VALUES (?1, ?2) \
-                 ON CONFLICT(key) DO UPDATE SET value = ?2 WHERE value = ?3",
-                name
-            );
+        let new = block_on(async move {
+            with_fresh_conn_retry(&pool, |conn| {
+                let name = name.clone();
+                let key = key.clone();
+                async move {
+                    let sql_select = format!("SELECT value FROM {} WHERE key = ?1", name);
+                    let sql_cas = format!(
+                        "INSERT INTO {} (key, value) VALUES (?1, ?2) \
+                         ON CONFLICT(key) DO UPDATE SET value = ?2 WHERE value = ?3",
+                        name
+                    );
 
-            // Compare-and-swap increment: read the old value, then write the
-            // incremented value only if the stored value still equals the old
-            // one. No transaction is held open across the two round-trips, so
-            // the remote write lock is never kept while waiting on the
-            // network, and a lost race simply retries with a fresh read.
-            for attempt in 0..CAS_ATTEMPTS {
-                let old: Option<Vec<u8>> = with_busy_retry(|| {
-                    let conn = conn.clone();
-                    let sql = sql_select.clone();
-                    let key = key.clone();
-                    async move {
-                        let mut cursor = conn
-                            .query(&sql, libsql::params![key])
-                            .await
-                            .map_err(|e| Error::LibSql(e.to_string()))?;
-                        match cursor
-                            .next()
-                            .await
-                            .map_err(|e| Error::LibSql(e.to_string()))?
-                        {
-                            Some(row) => {
-                                let value: Vec<u8> =
-                                    row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
-                                Ok(Some(value))
+                    // Compare-and-swap increment: read the old value, then write the
+                    // incremented value only if the stored value still equals the old
+                    // one. No transaction is held open across the two round-trips, so
+                    // the remote write lock is never kept while waiting on the
+                    // network, and a lost race simply retries with a fresh read.
+                    for attempt in 0..CAS_ATTEMPTS {
+                        let old: Option<Vec<u8>> = with_busy_retry(|| {
+                            let conn = conn.clone();
+                            let sql = sql_select.clone();
+                            let key = key.clone();
+                            async move {
+                                let mut cursor = conn
+                                    .query(&sql, libsql::params![key])
+                                    .await
+                                    .map_err(|e| Error::LibSql(e.to_string()))?;
+                                match cursor
+                                    .next()
+                                    .await
+                                    .map_err(|e| Error::LibSql(e.to_string()))?
+                                {
+                                    Some(row) => {
+                                        let value: Vec<u8> =
+                                            row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
+                                        Ok(Some(value))
+                                    }
+                                    None => Ok(None),
+                                }
                             }
-                            None => Ok(None),
+                        })
+                        .await?;
+
+                        let new = crate::utils::increment(old.as_deref())
+                            .expect("utils::increment always returns Some");
+
+                        // An absent old value is guarded with an empty blob, which no
+                        // increment ever stores, so a row that appears concurrently is
+                        // detected as a lost race instead of being clobbered.
+                        let changed = exec_changed_with_retry(
+                            &conn,
+                            &sql_cas,
+                            vec![
+                                key.clone().into(),
+                                new.clone().into(),
+                                old.clone().unwrap_or_default().into(),
+                            ],
+                        )
+                        .await?;
+
+                        if changed > 0 {
+                            return Ok(new);
                         }
+
+                        // A concurrent writer incremented this counter between our
+                        // read and our write. Back off briefly, then re-read and try
+                        // again.
+                        tokio::time::sleep(Duration::from_millis(50 + 50 * attempt as u64)).await;
                     }
-                })
-                .await?;
 
-                let new = crate::utils::increment(old.as_deref())
-                    .expect("utils::increment always returns Some");
-
-                // An absent old value is guarded with an empty blob, which no
-                // increment ever stores, so a row that appears concurrently is
-                // detected as a lost race instead of being clobbered.
-                let changed = exec_changed_with_retry(
-                    &conn,
-                    &sql_cas,
-                    vec![
-                        key.clone().into(),
-                        new.clone().into(),
-                        old.clone().unwrap_or_default().into(),
-                    ],
-                )
-                .await?;
-
-                if changed > 0 {
-                    self.watchers.wake(&key);
-                    pool.release(conn);
-                    return Ok(new);
+                    Err(Error::LibSql(
+                        "increment lost the compare-and-swap race too many times".to_owned(),
+                    ))
                 }
+            })
+            .await
+        })?;
 
-                // A concurrent writer incremented this counter between our
-                // read and our write. Back off briefly, then re-read and try
-                // again.
-                tokio::time::sleep(Duration::from_millis(50 + 50 * attempt as u64)).await;
-            }
-
-            // Losing the races means the connection itself is healthy (every
-            // attempt completed its round-trips), so return it to the pool
-            // instead of dropping it.
-            pool.release(conn);
-            Err(Error::LibSql(
-                "increment lost the compare-and-swap race too many times".to_owned(),
-            ))
-        })
+        self.watchers.wake(&wake_key);
+        Ok(new)
     }
 
     fn increment_batch<'a>(&self, iter: &mut dyn Iterator<Item = Vec<u8>>) -> Result<()> {
@@ -700,8 +776,6 @@ impl KvTree for TursoTable {
         }
 
         block_on(async move {
-            let conn = pool.acquire()?;
-
             // Read every counter's old value in a single request.
             let placeholders = (1..=keys.len())
                 .map(|i| format!("?{i}"))
@@ -714,37 +788,44 @@ impl KvTree for TursoTable {
             let select_params: Vec<libsql::Value> =
                 keys.iter().map(|key| key.clone().into()).collect();
 
+            let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = with_fresh_conn_retry(&pool, |conn| {
+                let sql = sql_select.clone();
+                let params = select_params.clone();
+                async move {
+                    let mut cursor = with_busy_retry(|| {
+                        let conn = conn.clone();
+                        let sql = sql.clone();
+                        let params = params.clone();
+                        async move {
+                            conn.query(&sql, params)
+                                .await
+                                .map_err(|e| Error::LibSql(e.to_string()))
+                        }
+                    })
+                    .await?;
+                    let mut rows = Vec::new();
+                    while let Some(row) = cursor
+                        .next()
+                        .await
+                        .map_err(|e| Error::LibSql(e.to_string()))?
+                    {
+                        let key: Vec<u8> = row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
+                        let value: Option<Vec<u8>> =
+                            row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
+                        rows.push((key, value));
+                    }
+                    Ok(rows)
+                }
+            })
+            .await?;
+
             let mut old_by_key: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>> =
                 keys.iter().map(|key| (key.clone(), None)).collect();
-            {
-                let mut cursor = with_busy_retry(|| {
-                    let conn = conn.clone();
-                    let sql = sql_select.clone();
-                    let params = select_params.clone();
-                    async move {
-                        conn.query(&sql, params)
-                            .await
-                            .map_err(|e| Error::LibSql(e.to_string()))
-                    }
-                })
-                .await?;
-                while let Some(row) = cursor
-                    .next()
-                    .await
-                    .map_err(|e| Error::LibSql(e.to_string()))?
-                {
-                    let key: Vec<u8> = row.get(0).map_err(|e| Error::LibSql(e.to_string()))?;
-                    let value: Option<Vec<u8>> =
-                        row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
-                    if old_by_key.contains_key(&key) {
-                        old_by_key.insert(key, value);
-                    }
+            for (key, value) in rows {
+                if old_by_key.contains_key(&key) {
+                    old_by_key.insert(key, value);
                 }
             }
-
-            // The read phase is done with this connection; hand it back before
-            // the batch phase, which checks out its own.
-            pool.release(conn);
 
             // One transactional batch of compare-and-swap increments, sent as
             // a single pipeline request: the remote write lock is held for one
@@ -780,10 +861,7 @@ impl KvTree for TursoTable {
         })
     }
 
-    fn scan_prefix<'a>(
-        &'a self,
-        prefix: Vec<u8>,
-    ) -> Box<dyn Iterator<Item = TupleOfBytes> + 'a> {
+    fn scan_prefix<'a>(&'a self, prefix: Vec<u8>) -> Box<dyn Iterator<Item = TupleOfBytes> + 'a> {
         Box::new(
             self.iter_from(&prefix, false)
                 .take_while(move |(key, _)| key.starts_with(&prefix)),
@@ -801,13 +879,14 @@ impl KvTree for TursoTable {
         let pool = self.pool.clone();
 
         block_on(async move {
-            let conn = pool.acquire()?;
-            let sql = format!("DELETE FROM {}", name);
-            let result = exec_with_retry(&conn, &sql, Vec::new()).await;
-            if result.is_ok() {
-                pool.release(conn);
-            }
-            result
+            with_fresh_conn_retry(&pool, |conn| {
+                let name = name.clone();
+                async move {
+                    let sql = format!("DELETE FROM {}", name);
+                    exec_with_retry(&conn, &sql, Vec::new()).await
+                }
+            })
+            .await
         })
     }
 }
