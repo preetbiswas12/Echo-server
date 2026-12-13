@@ -59,7 +59,9 @@ pub mod update_delayed_event {
         rate_limited: false,
         authentication: AccessToken,
         history: {
-            unstable => "/_matrix/client/{version}/rooms/{room_id}/delayed_events/{delay_id}",
+            unstable => "/_matrix/client/unstable/org.echoserver.delayed_events/rooms/{room_id}/delayed_events/{delay_id}",
+            1.0 => "/_matrix/client/r0/rooms/{room_id}/delayed_events/{delay_id}",
+            1.1 => "/_matrix/client/v3/rooms/{room_id}/delayed_events/{delay_id}",
         }
     }
 

@@ -2,7 +2,7 @@ pub mod api;
 pub mod clap;
 mod database;
 mod service;
-mod utils;
+pub mod utils;
 
 // Not async due to services() being used in many closures, and async closures are not stable as of writing
 // This is the case for every other occurrence of sync Mutex/RwLock, except for database related ones, where

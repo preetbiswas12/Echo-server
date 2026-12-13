@@ -1,7 +1,12 @@
 mod data;
 #[cfg(feature = "backend_turso")]
 mod turso_chunks;
-use std::{io::Cursor, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Cursor,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use conduit_config::{DirectoryStructure, MediaBackendConfig, S3MediaBackend};
 pub use data::Data;
@@ -89,6 +94,111 @@ pub struct FileMeta {
     pub file: Vec<u8>,
 }
 
+/// How long a generated thumbnail may be served from memory without being
+/// looked up in the database again. Bounds how long a thumbnail that was
+/// removed from the database (blocked/purged) can keep being served.
+const THUMBNAIL_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Upper bound for the in-memory thumbnail cache, in bytes. FIFO eviction by
+/// insertion order keeps this bounded.
+const THUMBNAIL_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Keyed on server name, media id and the *bucketed* thumbnail size (the same
+/// buckets `thumbnail_properties` uses) so requests for e.g. 96×96 and 48×48
+/// share one entry.
+type ThumbnailCacheKey = (String, String, u32, u32);
+
+struct CachedThumbnail {
+    file: Vec<u8>,
+    content_type: Option<String>,
+    filename: Option<String>,
+    /// Mirrors `FileInfo.size` so cached hits can be rate limited identically.
+    size: u64,
+    unauthenticated_access_permitted: bool,
+    inserted_at: Instant,
+}
+
+struct ThumbnailCacheInner {
+    entries: HashMap<ThumbnailCacheKey, CachedThumbnail>,
+    /// Insertion order; front = oldest, evicted first.
+    order: VecDeque<ThumbnailCacheKey>,
+    bytes: usize,
+}
+
+/// Bounded, TTL'd in-memory cache for generated thumbnails. Thumbnails are
+/// immutable (same mxc + bucket → same bytes), so hits only need to re-check
+/// rate limits; this avoids re-reading full-size originals from the database
+/// on every avatar/sticker request.
+pub struct ThumbnailCache {
+    inner: Mutex<ThumbnailCacheInner>,
+    max_bytes: usize,
+    ttl: Duration,
+}
+
+impl Default for ThumbnailCache {
+    fn default() -> Self {
+        Self::with_limits(THUMBNAIL_CACHE_MAX_BYTES, THUMBNAIL_CACHE_TTL)
+    }
+}
+
+impl ThumbnailCache {
+    fn with_limits(max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(ThumbnailCacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                bytes: 0,
+            }),
+            max_bytes,
+            ttl,
+        }
+    }
+
+    fn get(&self, key: &ThumbnailCacheKey) -> Option<CachedThumbnail> {
+        let mut inner = self.inner.lock().unwrap();
+        let expired = inner
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.inserted_at.elapsed() >= self.ttl);
+        if expired {
+            if let Some(removed) = inner.entries.remove(key) {
+                inner.bytes = inner.bytes.saturating_sub(removed.file.len());
+            }
+            return None;
+        }
+        inner.entries.get(key).map(|entry| CachedThumbnail {
+            file: entry.file.clone(),
+            content_type: entry.content_type.clone(),
+            filename: entry.filename.clone(),
+            size: entry.size,
+            unauthenticated_access_permitted: entry.unauthenticated_access_permitted,
+            inserted_at: entry.inserted_at,
+        })
+    }
+
+    fn insert(&self, key: ThumbnailCacheKey, entry: CachedThumbnail) {
+        let file_len = entry.file.len();
+        if file_len > self.max_bytes {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(old) = inner.entries.insert(key.clone(), entry) {
+            inner.bytes = inner.bytes.saturating_sub(old.file.len());
+        } else {
+            inner.order.push_back(key);
+        }
+        inner.bytes += file_len;
+        while inner.bytes > self.max_bytes {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&oldest) {
+                inner.bytes = inner.bytes.saturating_sub(removed.file.len());
+            }
+        }
+    }
+}
+
 pub enum MediaType {
     LocalMedia { thumbnail: bool },
     RemoteMedia { thumbnail: bool },
@@ -114,6 +224,7 @@ impl MediaType {
 
 pub struct Service {
     pub db: &'static dyn Data,
+    pub thumbnail_cache: ThumbnailCache,
 }
 
 pub struct BlockedMediaInfo {
@@ -303,6 +414,26 @@ impl Service {
         target: Target,
     ) -> Result<Option<FileMeta>> {
         if let Some((width, height, crop)) = self.thumbnail_properties(width, height) {
+            let cache_key = (servername.to_string(), media_id.to_owned(), width, height);
+            if let Some(cached) = self.thumbnail_cache.get(&cache_key) {
+                if target.is_authenticated() || cached.unauthenticated_access_permitted {
+                    services()
+                        .rate_limiting
+                        .check_media_download(target, cached.size)
+                        .await?;
+                    return Ok(Some(FileMeta {
+                        content_disposition: content_disposition(
+                            cached.filename,
+                            &cached.content_type,
+                        ),
+                        content_type: cached.content_type,
+                        file: cached.file,
+                    }));
+                }
+                // Unauthenticated and not permitted: fall through so the
+                // regular path applies the same `Ok(None)` rules.
+            }
+
             if let Ok(DbFileMeta {
                 sha256_digest,
                 filename,
@@ -328,6 +459,18 @@ impl Service {
                     .get_file(&sha256_digest, Some((servername, media_id)))
                     .await?;
 
+                self.thumbnail_cache.insert(
+                    cache_key.clone(),
+                    CachedThumbnail {
+                        file: file.clone(),
+                        content_type: content_type.clone(),
+                        filename: filename.clone(),
+                        size: file_info.size,
+                        unauthenticated_access_permitted,
+                        inserted_at: Instant::now(),
+                    },
+                );
+
                 Ok(Some(FileMeta {
                     content_disposition: content_disposition(filename, &content_type),
                     content_type,
@@ -339,7 +482,7 @@ impl Service {
                 sha256_digest,
                 filename,
                 content_type,
-                ..
+                unauthenticated_access_permitted,
             }) = self.db.search_file_metadata(servername, media_id)
             {
                 let content_disposition = content_disposition(filename.clone(), &content_type);
@@ -413,6 +556,18 @@ impl Service {
                         &thumbnail_bytes,
                     )
                     .await?;
+
+                    self.thumbnail_cache.insert(
+                        cache_key.clone(),
+                        CachedThumbnail {
+                            file: thumbnail_bytes.clone(),
+                            content_type: content_type.clone(),
+                            filename: filename.clone(),
+                            size: thumbnail_bytes.len() as u64,
+                            unauthenticated_access_permitted,
+                            inserted_at: Instant::now(),
+                        },
+                    );
 
                     Ok(Some(FileMeta {
                         content_disposition,
@@ -977,4 +1132,64 @@ fn generate_digests(file: &[u8]) -> (Output<Sha256>, String) {
 pub fn size(file: &[u8]) -> Result<u64> {
     u64::try_from(file.len())
         .map_err(|_| Error::BadRequest(ErrorKind::TooLarge, "File is too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached(file_len: usize) -> CachedThumbnail {
+        CachedThumbnail {
+            file: vec![0; file_len],
+            content_type: Some("image/png".to_owned()),
+            filename: None,
+            size: file_len as u64,
+            unauthenticated_access_permitted: false,
+            inserted_at: Instant::now(),
+        }
+    }
+
+    fn key(media_id: &str) -> ThumbnailCacheKey {
+        ("example.com".to_owned(), media_id.to_owned(), 96, 96)
+    }
+
+    #[test]
+    fn thumbnail_cache_serves_fresh_entries() {
+        let cache = ThumbnailCache::with_limits(1024, Duration::from_secs(60));
+        cache.insert(key("abc"), cached(128));
+
+        let hit = cache.get(&key("abc")).expect("fresh entry should hit");
+        assert_eq!(hit.file.len(), 128);
+        assert_eq!(hit.size, 128);
+        assert_eq!(hit.content_type.as_deref(), Some("image/png"));
+    }
+
+    #[test]
+    fn thumbnail_cache_expires_entries_after_ttl() {
+        let cache = ThumbnailCache::with_limits(1024, Duration::ZERO);
+        cache.insert(key("abc"), cached(128));
+
+        assert!(cache.get(&key("abc")).is_none());
+    }
+
+    #[test]
+    fn thumbnail_cache_evicts_oldest_entries_over_budget() {
+        let cache = ThumbnailCache::with_limits(150, Duration::from_secs(60));
+        cache.insert(key("first"), cached(100));
+        cache.insert(key("second"), cached(100));
+
+        assert!(
+            cache.get(&key("first")).is_none(),
+            "oldest entry should be evicted over budget"
+        );
+        assert!(cache.get(&key("second")).is_some());
+    }
+
+    #[test]
+    fn thumbnail_cache_ignores_oversized_entries() {
+        let cache = ThumbnailCache::with_limits(64, Duration::from_secs(60));
+        cache.insert(key("big"), cached(128));
+
+        assert!(cache.get(&key("big")).is_none());
+    }
 }

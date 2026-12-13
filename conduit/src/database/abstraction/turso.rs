@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tracing::error;
+use tracing::{error, warn};
 
 type TupleOfBytes = (Vec<u8>, Vec<u8>);
 
@@ -175,20 +175,38 @@ fn is_busy_error(e: &Error) -> bool {
 
 /// Matches connection-level failures of pooled remote connections, e.g. when
 /// Turso closes the underlying Hrana stream of a connection that sat idle in
-/// the pool (`stream not found`). These are worth retrying on a brand-new
-/// connection instead of failing the statement.
+/// the pool (`stream not found`) or the shared transport dies mid-request
+/// (`channel closed`, `connection closed before message completed`). These are
+/// worth retrying on a brand-new connection instead of failing the statement.
+///
+/// Busy/lock contention and compare-and-swap exhaustion ride on the same
+/// [`Error::LibSql`] wrapper but are not transport failures: a fresh connection
+/// cannot fix them, so they are excluded and left to [`with_busy_retry`] (or
+/// returned as-is).
 pub(crate) fn is_connection_error(e: &Error) -> bool {
     let s = e.to_string().to_lowercase();
-    s.contains("stream not found")
-        || s.contains("problem with the connection")
-        || s.contains("error sending request")
+    if s.contains("busy") || s.contains("locked") || s.contains("compare-and-swap") {
+        return false;
+    }
+    is_dead_channel(e) || s.contains("problem with the connection")
 }
 
-/// Matches the specific failure of using a connection whose Hrana stream
-/// Turso has already closed. Every other pooled connection that sat idle
-/// next to it is almost certainly stale too, so the whole pool is dropped.
-fn is_stream_gone(e: &Error) -> bool {
-    e.to_string().to_lowercase().contains("stream not found")
+/// Matches failures that mean the transport underneath a pooled connection
+/// (its Hrana stream, the shared WebSocket channel, or the TCP connection)
+/// is gone. When one pooled connection dies this way, every other connection
+/// that sat idle beside it shares the same fate, so the whole pool is dropped
+/// instead of being handed out to fail one operation after another.
+fn is_dead_channel(e: &Error) -> bool {
+    let s = e.to_string().to_lowercase();
+    s.contains("stream not found")
+        || s.contains("channel closed")
+        || s.contains("connection closed")
+        || s.contains("connection reset")
+        || s.contains("broken pipe")
+        || s.contains("connection refused")
+        || s.contains("error sending request")
+        || s.contains("operation was canceled")
+        || s.contains("unexpected eof")
 }
 
 /// How many times a database statement is retried while the remote database
@@ -234,17 +252,27 @@ where
 
 /// How many times an operation is retried on a fresh connection after a
 /// connection-level failure.
-const CONN_RETRIES: usize = 3;
+const CONN_RETRIES: usize = 5;
+
+/// Backoff before retry `attempt` (zero-based) of [`with_fresh_conn_retry`]:
+/// 100ms, 200ms, 400ms, 800ms (capped). Long enough to ride out a transient
+/// network blip between the app and the remote database, short enough that a
+/// total outage still fails the request quickly.
+fn conn_retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis(100_u64 << attempt.min(3))
+}
 
 /// Runs `f` with a pooled connection, retrying on a fresh connection when the
 /// operation fails with a connection-level error (e.g. Turso closed the Hrana
-/// stream of a connection that sat idle in the pool).
+/// stream of a connection that sat idle in the pool, or the shared transport
+/// channel was closed mid-request).
 ///
-/// A connection that fails this way is dropped, never returned to the pool; if
-/// Turso reports a dead stream, every other pooled connection is discarded too
-/// since they sat idle side by side and are almost certainly stale as well.
-/// Non-connection errors are returned immediately (and likewise drop the
-/// connection, matching the previous behaviour of the call sites).
+/// A connection that fails this way is dropped, never returned to the pool;
+/// when the failure shows the transport itself is dead, every other pooled
+/// connection is discarded too since they share the same fate and would just
+/// fail one operation after another. Non-connection errors are returned
+/// immediately (and likewise drop the connection, matching the previous
+/// behaviour of the call sites).
 pub(crate) async fn with_fresh_conn_retry<F, Fut, T>(pool: &ConnPool, mut f: F) -> Result<T>
 where
     F: FnMut(libsql::Connection) -> Fut,
@@ -253,20 +281,49 @@ where
     let mut last_err = None;
 
     for attempt in 0..CONN_RETRIES {
-        let conn = pool.acquire()?;
+        let conn = match pool.acquire() {
+            Ok(conn) => conn,
+            // Could not even open a connection: the transport to the remote
+            // database is down, so anything pooled alongside it is useless too.
+            Err(e) if is_connection_error(&e) => {
+                pool.discard_all();
+                last_err = Some(e);
+                if attempt + 1 < CONN_RETRIES {
+                    let e = last_err.as_ref().expect("recorded above");
+                    warn!(
+                        "turso: could not open a connection ({e}); retrying (attempt {}/{})",
+                        attempt + 2,
+                        CONN_RETRIES
+                    );
+                    tokio::time::sleep(conn_retry_delay(attempt)).await;
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         match f(conn.clone()).await {
             Ok(value) => {
                 pool.release(conn);
                 return Ok(value);
             }
             Err(e) if is_connection_error(&e) => {
-                if is_stream_gone(&e) {
+                if is_dead_channel(&e) {
                     pool.discard_all();
                 }
-                error!("turso: connection failed ({e}); retrying on a fresh connection");
                 last_err = Some(e);
                 if attempt + 1 < CONN_RETRIES {
-                    tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
+                    let e = last_err.as_ref().expect("recorded above");
+                    warn!(
+                        "turso: connection failed ({e}); retrying on a fresh connection (attempt {}/{})",
+                        attempt + 2,
+                        CONN_RETRIES
+                    );
+                    tokio::time::sleep(conn_retry_delay(attempt)).await;
+                } else {
+                    let e = last_err.as_ref().expect("recorded above");
+                    error!(
+                        "turso: connection failed ({e}); giving up after {CONN_RETRIES} attempts"
+                    );
                 }
             }
             Err(e) => return Err(e),
@@ -363,24 +420,49 @@ pub(crate) fn inline_sql_groups(
 /// write-lock contention. Each attempt checks out a pooled connection; a failed
 /// attempt drops its connection, so a stream that was left holding an open,
 /// but lock-free, transaction after a failed attempt is never reused.
+///
+/// On top of the busy-wait, a transport-level failure (dead channel, closed
+/// connection) retries the whole batch on a fresh connection, mirroring
+/// [`with_fresh_conn_retry`] — without it, one stale pooled connection turned
+/// every sync write into a client-visible error.
 pub(crate) async fn transactional_batch_with_retry(pool: Arc<ConnPool>, sql: String) -> Result<()> {
-    with_busy_retry(|| {
-        let pool = pool.clone();
-        let sql = sql.clone();
-        async move {
-            let conn = pool.acquire()?;
-            let result = conn
-                .execute_transactional_batch(&sql)
-                .await
-                .map(|_| ())
-                .map_err(|e| Error::LibSql(e.to_string()));
-            if result.is_ok() {
-                pool.release(conn);
+    let mut attempt = 0;
+    loop {
+        let result = with_busy_retry(|| {
+            let pool = pool.clone();
+            let sql = sql.clone();
+            async move {
+                let conn = pool.acquire()?;
+                let result = conn
+                    .execute_transactional_batch(&sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| Error::LibSql(e.to_string()));
+                if result.is_ok() {
+                    pool.release(conn);
+                }
+                result
             }
-            result
+        })
+        .await;
+
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if is_connection_error(&e) && attempt + 1 < CONN_RETRIES => {
+                if is_dead_channel(&e) {
+                    pool.discard_all();
+                }
+                attempt += 1;
+                warn!(
+                    "turso: batch failed ({e}); retrying on a fresh connection (attempt {}/{})",
+                    attempt + 1,
+                    CONN_RETRIES
+                );
+                tokio::time::sleep(conn_retry_delay(attempt - 1)).await;
+            }
+            Err(e) => return Err(e),
         }
-    })
-    .await
+    }
 }
 
 fn ensure_kv_table(pool: &Arc<ConnPool>, name: &str) -> Result<()> {
@@ -390,63 +472,67 @@ fn ensure_kv_table(pool: &Arc<ConnPool>, name: &str) -> Result<()> {
     let sql = format!(
         "CREATE TABLE IF NOT EXISTS \"{name}\" (\"key\" BLOB PRIMARY KEY, \"value\" BLOB NOT NULL)"
     );
-    block_on(async {
-        let conn = pool.acquire()?;
-        let result = exec_with_retry(&conn, &sql, Vec::new()).await;
-        if result.is_ok() {
-            pool.release(conn);
-        }
-        result
+    block_on(async move {
+        // Retried on a fresh connection like every other statement: a stale
+        // pooled connection at startup used to fail table creation outright.
+        with_fresh_conn_retry(pool, |conn| {
+            let sql = sql.clone();
+            async move { exec_with_retry(&conn, &sql, Vec::new()).await }
+        })
+        .await
     })
 }
 
 impl Engine {
     fn ensure_aux_tables(&self) -> Result<()> {
-        block_on(async {
-            let conn = self.pool.acquire()?;
-            exec_with_retry(
-                &conn,
-                "CREATE TABLE IF NOT EXISTS media_chunks (file_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, chunk_data BLOB NOT NULL, chunk_hash BLOB, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')), PRIMARY KEY (file_id, chunk_index))",
-                Vec::new(),
-            )
-            .await?;
-            exec_with_retry(
-                &conn,
-                "CREATE INDEX IF NOT EXISTS idx_media_chunks_created_at ON media_chunks(created_at)",
-                Vec::new(),
-            )
-            .await?;
-
-            // Databases created before the chunked media backend existed have a
-            // media_chunks table without the chunk_hash column; add it if missing.
-            let mut cursor = conn
-                .query("PRAGMA table_info(media_chunks)", libsql::params![])
-                .await
-                .map_err(|e| Error::LibSql(e.to_string()))?;
-            let mut has_chunk_hash = false;
-            while let Some(row) = cursor
-                .next()
-                .await
-                .map_err(|e| Error::LibSql(e.to_string()))?
-            {
-                let name: String = row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
-                if name == "chunk_hash" {
-                    has_chunk_hash = true;
-                }
-            }
-            drop(cursor);
-
-            if !has_chunk_hash {
+        block_on(async move {
+            // Retried on a fresh connection like every other statement: a stale
+            // pooled connection at startup used to fail initialization outright.
+            with_fresh_conn_retry(&self.pool, |conn| async move {
                 exec_with_retry(
                     &conn,
-                    "ALTER TABLE media_chunks ADD COLUMN chunk_hash BLOB",
+                    "CREATE TABLE IF NOT EXISTS media_chunks (file_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, chunk_data BLOB NOT NULL, chunk_hash BLOB, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')), PRIMARY KEY (file_id, chunk_index))",
                     Vec::new(),
                 )
                 .await?;
-            }
+                exec_with_retry(
+                    &conn,
+                    "CREATE INDEX IF NOT EXISTS idx_media_chunks_created_at ON media_chunks(created_at)",
+                    Vec::new(),
+                )
+                .await?;
 
-            self.pool.release(conn);
-            Ok(())
+                // Databases created before the chunked media backend existed have a
+                // media_chunks table without the chunk_hash column; add it if missing.
+                let mut cursor = conn
+                    .query("PRAGMA table_info(media_chunks)", libsql::params![])
+                    .await
+                    .map_err(|e| Error::LibSql(e.to_string()))?;
+                let mut has_chunk_hash = false;
+                while let Some(row) = cursor
+                    .next()
+                    .await
+                    .map_err(|e| Error::LibSql(e.to_string()))?
+                {
+                    let name: String = row.get(1).map_err(|e| Error::LibSql(e.to_string()))?;
+                    if name == "chunk_hash" {
+                        has_chunk_hash = true;
+                    }
+                }
+                drop(cursor);
+
+                if !has_chunk_hash {
+                    exec_with_retry(
+                        &conn,
+                        "ALTER TABLE media_chunks ADD COLUMN chunk_hash BLOB",
+                        Vec::new(),
+                    )
+                    .await?;
+                }
+
+                Ok(())
+            })
+            .await
         })
     }
 }

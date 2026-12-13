@@ -37,6 +37,7 @@ use crate::{
     api::{OptionalAuthSenderInfo, UserOrAppserviceInfo},
     service::appservice::RegistrationInfo,
     services,
+    utils::redact_credentials,
 };
 
 async fn into_checked_parts(
@@ -154,7 +155,13 @@ impl SupportedAuthScheme for ServerSignatures {
         let mut req = Request::builder().uri(parts.uri).method(parts.method);
         *req.headers_mut().unwrap() = parts.headers;
         let req = req.body(body).unwrap();
-        debug!("{:?}", req);
+        // Log method + URI only: a full `{:?}` dump would include the
+        // `Authorization` header and any `access_token` query parameter.
+        debug!(
+            method = %req.method(),
+            uri = %redact_credentials(&req.uri().to_string()),
+            "Verifying signed request"
+        );
         match extracted_auth.verify_http_request(
             &req,
             services().globals.server_name(),
@@ -239,7 +246,11 @@ impl SupportedAuthScheme for AccessToken {
             let query_params: QueryParams = match serde_html_form::from_str(query) {
                 Ok(params) => params,
                 Err(e) => {
-                    error!(%query, "Failed to deserialize query parameters: {}", e);
+                    error!(
+                        query = %redact_credentials(query),
+                        "Failed to deserialize query parameters: {}",
+                        e
+                    );
                     return Err(Error::BadRequest(
                         ErrorKind::Unknown,
                         "Failed to read query parameters",
@@ -501,7 +512,14 @@ where
 
         let http_request = http_request.body(body.as_ref()).unwrap();
 
-        debug!("{:?}", http_request);
+        // Log method + URI only: a full `{:?}` dump would include the
+        // `Authorization: Bearer` header and any `access_token` query
+        // parameter, both of which are live credentials.
+        debug!(
+            method = %http_request.method(),
+            uri = %redact_credentials(&http_request.uri().to_string()),
+            "Incoming request"
+        );
 
         let body = T::try_from_http_request(
             http_request,

@@ -78,6 +78,69 @@ pub fn random_string(length: usize) -> String {
         .collect()
 }
 
+/// Redact credentials from a string before logging it.
+///
+/// Clients may pass `access_token` as a query parameter (the spec allows both
+/// the `Authorization` header and the query form), so any log line containing
+/// a raw URI can leak a live token — these end up in shared deployment logs.
+/// Replaces each value with `<redacted>`; everything else is preserved.
+pub fn redact_credentials(s: &str) -> String {
+    const KEY: &str = "access_token=";
+    if !s.contains(KEY) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find(KEY) {
+        out.push_str(&rest[..idx]);
+        out.push_str(KEY);
+        out.push_str("<redacted>");
+        let value = &rest[idx + KEY.len()..];
+        rest = match value.find('&') {
+            Some(i) => &value[i..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_credentials;
+
+    #[test]
+    fn redacts_access_token_values() {
+        // Query parameter form (what the sticker picker and ruma accept).
+        assert_eq!(
+            redact_credentials(
+                "/_matrix/media/v3/download/echo.org/abc?width=96&access_token=s3cret123"
+            ),
+            "/_matrix/media/v3/download/echo.org/abc?width=96&access_token=<redacted>"
+        );
+        // Token first, other params after it.
+        assert_eq!(
+            redact_credentials("x?access_token=abc&y=1"),
+            "x?access_token=<redacted>&y=1"
+        );
+        // Token as the only parameter.
+        assert_eq!(
+            redact_credentials("/_matrix/client/v3/whoami?access_token=abc"),
+            "/_matrix/client/v3/whoami?access_token=<redacted>"
+        );
+        // Untouched strings are returned as-is (no allocation change in content).
+        assert_eq!(
+            redact_credentials("/_matrix/client/v3/whoami"),
+            "/_matrix/client/v3/whoami"
+        );
+        // Only the credential is redacted, never the rest of the query.
+        assert_eq!(
+            redact_credentials("/a?b=1&access_token=zzz&c=2"),
+            "/a?b=1&access_token=<redacted>&c=2"
+        );
+    }
+}
+
 /// Calculate a new hash for the given password
 pub fn calculate_password_hash(password: &str) -> Result<String, argon2::Error> {
     let hashing_config = Config {

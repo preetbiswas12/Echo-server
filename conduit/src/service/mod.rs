@@ -133,7 +133,10 @@ impl Services {
             calls: calls::Service { db },
             delayed_events: Arc::new(delayed_events::Service::new()),
             stickers: stickers::Service { db },
-            media: Arc::new(media::Service { db }),
+            media: Arc::new(media::Service {
+                db,
+                thumbnail_cache: Default::default(),
+            }),
             sending: sending::Service::build(db, &config),
 
             rate_limiting: rate_limiting::Service::build(&config),

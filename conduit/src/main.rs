@@ -16,7 +16,7 @@ use figment::{
     value::Uncased,
 };
 use http::{
-    Method, StatusCode, Uri,
+    HeaderMap, HeaderValue, Method, StatusCode, Uri,
     header::{self, CONTENT_SECURITY_POLICY, HeaderName},
 };
 use opentelemetry::trace::TracerProvider;
@@ -26,6 +26,7 @@ use ruma::api::{
     error::{Error as RumaError, ErrorBody, ErrorKind, StandardErrorBody},
     path_builder::PathBuilder,
 };
+use sha2::{Digest, Sha256};
 use tokio::signal;
 use tower::ServiceBuilder;
 use tower_http::{
@@ -221,6 +222,89 @@ async fn set_csp_header(response: Response) -> impl IntoResponse {
     )
 }
 
+/// `Cache-Control` for successful media responses. mxc URIs are immutable, so
+/// clients may keep the bytes for a day without revalidating; `private` keeps
+/// shared caches from storing potentially credential-gated media.
+const MEDIA_CACHE_CONTROL: &str = "private, max-age=86400, immutable";
+
+/// Adds cache headers to media downloads and thumbnails and answers
+/// conditional requests with `304 Not Modified` without running the handler.
+/// Failed lookups are marked `no-store` so a cached 404 can never mask a
+/// later success.
+async fn media_cache_headers(req: http::Request<Body>, next: axum::middleware::Next) -> Response {
+    let Some(path_and_query) = media_cache_key(req.method(), req.uri()) else {
+        return next.run(req).await;
+    };
+    let etag = media_etag(&path_and_query);
+
+    if let Some(if_none_match) = req.headers().get(header::IF_NONE_MATCH) {
+        let matched = if_none_match.to_str().is_ok_and(|values| {
+            values
+                .split(',')
+                .any(|value| value.trim() == "*" || value.trim() == etag)
+        });
+        if matched {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            apply_media_cache_headers(response.headers_mut(), &etag);
+            return response;
+        }
+    }
+
+    let mut response = next.run(req).await;
+    if response.status().is_success() {
+        apply_media_cache_headers(response.headers_mut(), &etag);
+    } else {
+        response
+            .headers_mut()
+            .entry(header::CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn apply_media_cache_headers(headers: &mut HeaderMap, etag: &str) {
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static(MEDIA_CACHE_CONTROL));
+    headers.entry(header::ETAG).or_insert_with(|| {
+        HeaderValue::try_from(etag).expect("ETag contains only printable ASCII")
+    });
+    headers
+        .entry(header::VARY)
+        .or_insert_with(|| HeaderValue::from_static("Authorization"));
+}
+
+/// The `path?query` of `uri` when it addresses a local media download or
+/// thumbnail endpoint, `None` otherwise. The query is part of the key: it
+/// selects dimensions and (via `access_token`) the credential used.
+fn media_cache_key(method: &Method, uri: &Uri) -> Option<String> {
+    if *method != Method::GET && *method != Method::HEAD {
+        return None;
+    }
+
+    let path = uri.path();
+    let rest = path
+        .strip_prefix("/_matrix/media/v3/")
+        .or_else(|| path.strip_prefix("/_matrix/media/r0/"))
+        .or_else(|| path.strip_prefix("/_matrix/client/v1/media/"))?;
+
+    if !rest.starts_with("download/") && !rest.starts_with("thumbnail/") {
+        return None;
+    }
+
+    Some(uri.path_and_query()?.to_string())
+}
+
+/// Strong validator derived from the immutable media URL itself, so no body
+/// read is needed to emit or check it.
+fn media_etag(path_and_query: &str) -> String {
+    format!(
+        "\"{}\"",
+        hex::encode(Sha256::digest(path_and_query.as_bytes()))
+    )
+}
+
 async fn run_server() -> io::Result<()> {
     let config = &services().globals.config;
     let addr = SocketAddr::from((config.address, config.port));
@@ -264,7 +348,8 @@ async fn run_server() -> io::Result<()> {
                 ])
                 .max_age(Duration::from_secs(86400)),
         )
-        .layer(map_response(set_csp_header));
+        .layer(map_response(set_csp_header))
+        .layer(axum::middleware::from_fn(media_cache_headers));
 
     let app = routes(config)
         .layer(middlewares)
@@ -319,7 +404,10 @@ async fn unrecognized_method(
     let uri = req.uri().clone();
     let inner = next.run(req).await;
     if inner.status() == StatusCode::METHOD_NOT_ALLOWED {
-        warn!("Method not allowed: {method} {uri}");
+        warn!(
+            "Method not allowed: {method} {}",
+            utils::redact_credentials(&uri.to_string())
+        );
         return Ok(RumaResponse(UiaaResponse::MatrixError(RumaError {
             body: ErrorBody::Standard(StandardErrorBody {
                 kind: ErrorKind::Unrecognized,
@@ -603,9 +691,31 @@ async fn federation_disabled(_: Uri) -> impl IntoResponse {
     Error::BadServerResponse("Federation is disabled.")
 }
 
-async fn not_found(uri: Uri) -> impl IntoResponse {
-    warn!("Not found: {uri}");
-    Error::BadRequest(ErrorKind::Unrecognized, "Unrecognized request")
+async fn not_found(uri: Uri) -> Response {
+    // Some clients build media URLs as `/matrix/media/...` instead of the
+    // spec'd `/_matrix/media/...` (missing the leading underscore), which
+    // would otherwise 404 every avatar and sticker they request. Redirect to
+    // the corrected path (query preserved) rather than rejecting the request.
+    // A corrected path never matches this branch again, so there is no loop.
+    if let Some(rest) = uri.path().strip_prefix("/matrix/") {
+        let mut redirect = format!("/_matrix/{rest}");
+        if let Some(query) = uri.query() {
+            redirect.push('?');
+            redirect.push_str(query);
+        }
+        warn!(
+            "Not found: {}; redirecting to {}",
+            utils::redact_credentials(&uri.to_string()),
+            utils::redact_credentials(&redirect)
+        );
+        return (
+            StatusCode::PERMANENT_REDIRECT,
+            [(header::LOCATION, redirect)],
+        )
+            .into_response();
+    }
+    warn!("Not found: {}", utils::redact_credentials(&uri.to_string()));
+    Error::BadRequest(ErrorKind::Unrecognized, "Unrecognized request").into_response()
 }
 
 async fn initial_sync(_uri: Uri) -> impl IntoResponse {
@@ -712,4 +822,65 @@ fn maximize_fd_limit() -> Result<(), nix::errno::Errno> {
     debug!("Increased nofile soft limit to {hard_limit}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cache_key(method: Method, uri: &str) -> Option<String> {
+        media_cache_key(&method, &uri.parse().expect("test URI should parse"))
+    }
+
+    #[test]
+    fn media_cache_key_matches_downloads_and_thumbnails() {
+        for uri in [
+            "/_matrix/media/v3/download/example.com/abc",
+            "/_matrix/media/r0/thumbnail/example.com/abc?width=96&height=96&method=scale",
+            "/_matrix/client/v1/media/download/example.com/abc",
+            "/_matrix/client/v1/media/thumbnail/example.com/abc?width=96&height=96",
+        ] {
+            assert!(
+                cache_key(Method::GET, uri).is_some(),
+                "{uri} should be cacheable"
+            );
+        }
+        assert!(cache_key(Method::HEAD, "/_matrix/media/v3/download/example.com/abc").is_some());
+    }
+
+    #[test]
+    fn media_cache_key_skips_other_requests() {
+        for uri in [
+            "/_matrix/media/v3/config",
+            "/_matrix/client/v3/rooms/!room/messages",
+            "/_matrix/client/v1/media/upload",
+            // The legacy path without the leading underscore is redirected by
+            // `not_found`, it must not be treated as a cacheable media URL.
+            "/matrix/media/v3/download/example.com/abc",
+        ] {
+            assert!(
+                cache_key(Method::GET, uri).is_none(),
+                "{uri} should not be cacheable"
+            );
+        }
+        assert!(cache_key(Method::POST, "/_matrix/media/v3/download/example.com/abc").is_none());
+    }
+
+    #[test]
+    fn media_etag_is_stable_per_url() {
+        let download = media_etag("/_matrix/media/v3/download/example.com/abc");
+        assert_eq!(
+            download,
+            media_etag("/_matrix/media/v3/download/example.com/abc")
+        );
+        assert_ne!(
+            download,
+            media_etag("/_matrix/media/v3/download/example.com/abd")
+        );
+        assert_ne!(
+            media_etag("/_matrix/media/v3/thumbnail/example.com/abc?width=96"),
+            media_etag("/_matrix/media/v3/thumbnail/example.com/abc?width=32")
+        );
+        assert!(download.starts_with('"') && download.ends_with('"'));
+    }
 }
