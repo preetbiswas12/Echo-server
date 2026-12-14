@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 type TupleOfBytes = (Vec<u8>, Vec<u8>);
 
@@ -262,6 +262,30 @@ fn conn_retry_delay(attempt: usize) -> Duration {
     Duration::from_millis(100_u64 << attempt.min(3))
 }
 
+/// Whether a shutdown has been requested.
+///
+/// Reads [`crate::SERVICES`] defensively instead of calling `services()`:
+/// during database initialization the global services do not exist yet and
+/// `services()` would panic. An unavailable (or poisoned) lock means nothing
+/// can be shutting down yet, so `false` is returned.
+///
+/// Used to skip retry sleeps during teardown: a retry timer created while the
+/// runtime is shutting down panics with "A Tokio 1.x context was found, but
+/// it is being shutdown".
+fn shutdown_requested() -> bool {
+    crate::SERVICES
+        .read()
+        .map(|guard| {
+            guard.as_ref().is_some_and(|services| {
+                services
+                    .globals
+                    .shutdown
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Runs `f` with a pooled connection, retrying on a fresh connection when the
 /// operation fails with a connection-level error (e.g. Turso closed the Hrana
 /// stream of a connection that sat idle in the pool, or the shared transport
@@ -289,6 +313,10 @@ where
                 pool.discard_all();
                 last_err = Some(e);
                 if attempt + 1 < CONN_RETRIES {
+                    if shutdown_requested() {
+                        debug!("turso: shutdown requested; returning without retrying");
+                        break;
+                    }
                     let e = last_err.as_ref().expect("recorded above");
                     warn!(
                         "turso: could not open a connection ({e}); retrying (attempt {}/{})",
@@ -312,6 +340,10 @@ where
                 }
                 last_err = Some(e);
                 if attempt + 1 < CONN_RETRIES {
+                    if shutdown_requested() {
+                        debug!("turso: shutdown requested; returning without retrying");
+                        break;
+                    }
                     let e = last_err.as_ref().expect("recorded above");
                     warn!(
                         "turso: connection failed ({e}); retrying on a fresh connection (attempt {}/{})",
@@ -453,6 +485,10 @@ pub(crate) async fn transactional_batch_with_retry(pool: Arc<ConnPool>, sql: Str
                     pool.discard_all();
                 }
                 attempt += 1;
+                if shutdown_requested() {
+                    debug!("turso: shutdown requested; returning the batch error without retrying");
+                    return Err(e);
+                }
                 warn!(
                     "turso: batch failed ({e}); retrying on a fresh connection (attempt {}/{})",
                     attempt + 1,
@@ -974,5 +1010,18 @@ impl KvTree for TursoTable {
             })
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shutdown_requested;
+
+    #[test]
+    fn no_shutdown_before_services_are_initialized() {
+        // The global services are unset both in tests and during database
+        // init; shutdown_requested must not panic (it must not call
+        // services(), which expects them) and must report "no shutdown".
+        assert!(!shutdown_requested());
     }
 }
