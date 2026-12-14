@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn redacts_access_token_values() {
-        // Query parameter form (what the sticker picker and ruma accept).
+        // Query parameter form (what ruma accepts).
         assert_eq!(
             redact_credentials(
                 "/_matrix/media/v3/download/echo.org/abc?width=96&access_token=s3cret123"

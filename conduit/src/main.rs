@@ -543,11 +543,6 @@ fn routes(config: &Config) -> Router {
             "/_matrix/client/unstable/org.echoserver.livekit/webhook",
             post(client_server::livekit_webhook_route),
         )
-        .ruma_route(client_server::create_sticker_pack_route)
-        .ruma_route(client_server::list_sticker_packs_route)
-        .ruma_route(client_server::get_sticker_pack_route)
-        .ruma_route(client_server::add_sticker_route)
-        .ruma_route(client_server::delete_sticker_pack_route)
         .ruma_route(client_server::send_event_to_device_route)
         .ruma_route(client_server::get_media_config_route)
         .ruma_route(client_server::get_media_config_auth_route)
@@ -694,7 +689,7 @@ async fn federation_disabled(_: Uri) -> impl IntoResponse {
 async fn not_found(uri: Uri) -> Response {
     // Some clients build media URLs as `/matrix/media/...` instead of the
     // spec'd `/_matrix/media/...` (missing the leading underscore), which
-    // would otherwise 404 every avatar and sticker they request. Redirect to
+    // would otherwise 404 every avatar they request. Redirect to
     // the corrected path (query preserved) rather than rejecting the request.
     // A corrected path never matches this branch again, so there is no loop.
     if let Some(rest) = uri.path().strip_prefix("/matrix/") {

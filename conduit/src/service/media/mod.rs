@@ -170,7 +170,7 @@ struct ThumbnailCacheInner {
 /// Bounded, TTL'd in-memory cache for generated thumbnails. Thumbnails are
 /// immutable (same mxc + bucket → same bytes), so hits only need to re-check
 /// rate limits; this avoids re-reading full-size originals from the database
-/// on every avatar/sticker request.
+/// on every avatar request.
 pub struct ThumbnailCache {
     inner: Mutex<ThumbnailCacheInner>,
     max_bytes: usize,

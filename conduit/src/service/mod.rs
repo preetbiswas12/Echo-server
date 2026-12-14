@@ -22,7 +22,6 @@ pub mod pusher;
 pub mod rate_limiting;
 pub mod rooms;
 pub mod sending;
-pub mod stickers;
 pub mod transaction_ids;
 pub mod uiaa;
 pub mod users;
@@ -38,7 +37,6 @@ pub struct Services {
     pub admin: Arc<admin::Service>,
     pub calls: calls::Service,
     pub delayed_events: Arc<delayed_events::Service>,
-    pub stickers: stickers::Service,
     pub globals: globals::Service,
     pub key_backups: key_backups::Service,
     pub media: Arc<media::Service>,
@@ -58,7 +56,6 @@ impl Services {
             + globals::Data
             + key_backups::Data
             + calls::Data
-            + stickers::Data
             + media::Data
             + sending::Data
             + 'static,
@@ -132,7 +129,6 @@ impl Services {
             key_backups: key_backups::Service { db },
             calls: calls::Service { db },
             delayed_events: Arc::new(delayed_events::Service::new()),
-            stickers: stickers::Service { db },
             media: Arc::new(media::Service {
                 db,
                 thumbnail_cache: media::ThumbnailCache::with_limits(
