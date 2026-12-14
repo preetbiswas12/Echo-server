@@ -66,6 +66,12 @@ The `global` section contains the following fields:
 | `emergency_password` | `string` | Set a password to login as the `conduit` user in case of emergency | N/A |
 | `well_known` | `table` | Used for [delegation](delegation.md) | See [delegation](delegation.md) |
 
+> **Note for memory-constrained deployments:** every request body is buffered
+> in memory up to `max_request_size`. On instances with 512 MB – 1 GB of RAM,
+> lower it to 10 MB (`max_request_size = 10485760`, or
+> `CONDUIT_MAX_REQUEST_SIZE=10485760`) so request buffering stays within the
+> memory budget.
+
 ### Media
 The `media` table is used to configure how media is stored and where. Currently, there is only one available
 backend, that being `filesystem`. The backend can be set using the `backend` field. Example:
@@ -73,6 +79,13 @@ backend, that being `filesystem`. The backend can be set using the `backend` fie
 [global.media]
 backend = "filesystem" # the default backend
 ```
+
+The table also accepts:
+- `max_thumbnail_cache_bytes`: upper bound, in bytes, for the in-memory cache of
+  generated thumbnails (default: `67108864`, 64 MiB; env:
+  `CONDUIT_MEDIA_MAX_THUMBNAIL_CACHE_BYTES`). The cache lets the server answer
+  repeated avatar/thumbnail requests without re-reading full-size originals
+  from the database; lower it on memory-constrained instances.
 
 #### Filesystem backend
 The filesystem backend has the following fields:

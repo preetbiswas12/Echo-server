@@ -4,7 +4,7 @@ use std::{
 };
 
 use lru_cache::LruCache;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, Semaphore, broadcast};
 
 use crate::{Config, Result};
 use tokio::sync::RwLock;
@@ -135,7 +135,11 @@ impl Services {
             stickers: stickers::Service { db },
             media: Arc::new(media::Service {
                 db,
-                thumbnail_cache: Default::default(),
+                thumbnail_cache: media::ThumbnailCache::with_limits(
+                    config.media.max_thumbnail_cache_bytes as usize,
+                    media::THUMBNAIL_CACHE_TTL,
+                ),
+                decode_semaphore: Arc::new(Semaphore::new(media::DECODE_CONCURRENCY)),
             }),
             sending: sending::Service::build(db, &config),
 

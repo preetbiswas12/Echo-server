@@ -279,6 +279,9 @@ impl TryFrom<IncompleteConfig> for Config {
         };
 
         let media = MediaConfig {
+            max_thumbnail_cache_bytes: media
+                .max_thumbnail_cache_bytes
+                .unwrap_or(DEFAULT_MAX_THUMBNAIL_CACHE_BYTES),
             backend: match media.backend {
                 IncompleteMediaBackendConfig::FileSystem {
                     path,
@@ -537,13 +540,22 @@ pub struct IncompleteMediaConfig {
     #[serde(flatten, default)]
     pub backend: IncompleteMediaBackendConfig,
     pub retention: IncompleteMediaRetentionConfig,
+    /// Upper bound for the in-memory thumbnail cache, in bytes. `None` uses
+    /// [`DEFAULT_MAX_THUMBNAIL_CACHE_BYTES`].
+    #[serde(default)]
+    pub max_thumbnail_cache_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct MediaConfig {
     pub backend: MediaBackendConfig,
     pub retention: MediaRetentionConfig,
+    /// Upper bound for the in-memory thumbnail cache, in bytes.
+    pub max_thumbnail_cache_bytes: u64,
 }
+
+/// Default upper bound for the in-memory thumbnail cache: 64 MiB.
+pub const DEFAULT_MAX_THUMBNAIL_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 type IncompleteMediaRetentionConfig = Option<HashSet<IncompleteScopedMediaRetentionConfig>>;
 

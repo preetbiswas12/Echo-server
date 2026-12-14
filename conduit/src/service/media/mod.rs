@@ -36,6 +36,7 @@ pub struct DbFileMeta {
 use tokio::{
     fs::{self, File},
     io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
     time::interval,
 };
 
@@ -97,11 +98,52 @@ pub struct FileMeta {
 /// How long a generated thumbnail may be served from memory without being
 /// looked up in the database again. Bounds how long a thumbnail that was
 /// removed from the database (blocked/purged) can keep being served.
-const THUMBNAIL_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+pub(crate) const THUMBNAIL_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Upper bound for the in-memory thumbnail cache, in bytes. FIFO eviction by
-/// insertion order keeps this bounded.
+/// insertion order keeps this bounded. Overridable via
+/// `media.max_thumbnail_cache_bytes` in the config.
 const THUMBNAIL_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest decoded RGBA footprint (width × height × 4 bytes) allowed for a
+/// single thumbnail generation: 96 MiB ≈ 24 megapixels. Originals above this
+/// are served as-is instead of being decoded, so one huge upload can never
+/// balloon the heap of a small instance.
+const DECODE_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
+
+/// How many thumbnails may be decoded concurrently. Each in-flight generation
+/// holds at most one decoded original (bounded by [`DECODE_BUDGET_BYTES`]) plus
+/// the file bytes, so this bounds the decode-related heap to roughly
+/// `DECODE_CONCURRENCY × (DECODE_BUDGET_BYTES + max_request_size)`.
+pub(crate) const DECODE_CONCURRENCY: usize = 2;
+
+/// Why a thumbnail request should be served with the original file instead of
+/// decoding it to generate a thumbnail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipDecode {
+    /// The requested thumbnail is not smaller than the original, so the
+    /// original is returned unchanged.
+    TargetNotSmaller,
+    /// Decoding the original would exceed [`DECODE_BUDGET_BYTES`].
+    DecodeBudgetExceeded,
+}
+
+/// Pure decision on whether generating a thumbnail may skip decoding the
+/// original entirely: either the target is not smaller than the original
+/// (serve it unchanged) or its decoded RGBA footprint would exceed
+/// [`DECODE_BUDGET_BYTES`].
+fn should_skip_decode(target: (u32, u32), original: (u32, u32)) -> Option<SkipDecode> {
+    let (width, height) = target;
+    let (original_width, original_height) = original;
+    if width > original_width || height > original_height {
+        return Some(SkipDecode::TargetNotSmaller);
+    }
+    let decoded_bytes = u64::from(original_width) * u64::from(original_height) * 4;
+    if decoded_bytes > DECODE_BUDGET_BYTES {
+        return Some(SkipDecode::DecodeBudgetExceeded);
+    }
+    None
+}
 
 /// Keyed on server name, media id and the *bucketed* thumbnail size (the same
 /// buckets `thumbnail_properties` uses) so requests for e.g. 96×96 and 48×48
@@ -142,7 +184,7 @@ impl Default for ThumbnailCache {
 }
 
 impl ThumbnailCache {
-    fn with_limits(max_bytes: usize, ttl: Duration) -> Self {
+    pub(crate) fn with_limits(max_bytes: usize, ttl: Duration) -> Self {
         Self {
             inner: Mutex::new(ThumbnailCacheInner {
                 entries: HashMap::new(),
@@ -225,6 +267,10 @@ impl MediaType {
 pub struct Service {
     pub db: &'static dyn Data,
     pub thumbnail_cache: ThumbnailCache,
+    /// Held for the whole thumbnail generation path (fetch, decode, encode,
+    /// cache insert) so full-size originals are never decoded concurrently
+    /// beyond [`DECODE_CONCURRENCY`].
+    pub decode_semaphore: Arc<Semaphore>,
 }
 
 pub struct BlockedMediaInfo {
@@ -486,101 +532,134 @@ impl Service {
             }) = self.db.search_file_metadata(servername, media_id)
             {
                 let content_disposition = content_disposition(filename.clone(), &content_type);
+
+                // Hold a decode permit for the whole generation path so at
+                // most DECODE_CONCURRENCY originals are fetched, decoded and
+                // encoded at the same time.
+                let _decode_permit = self
+                    .decode_semaphore
+                    .acquire()
+                    .await
+                    .expect("decode semaphore is never closed");
+
                 // Generate a thumbnail
                 let file = self.get_file(&sha256_digest, None).await?;
 
-                if let Ok(image) = image::load_from_memory(&file) {
-                    let original_width = image.width();
-                    let original_height = image.height();
-                    if width > original_width || height > original_height {
-                        return Ok(Some(FileMeta {
-                            content_disposition,
-                            content_type,
-                            file,
-                        }));
-                    }
-
-                    let thumbnail = if crop {
-                        image.resize_to_fill(width, height, FilterType::CatmullRom)
-                    } else {
-                        let (exact_width, exact_height) = {
-                            // Copied from image::dynimage::resize_dimensions
-                            let ratio = u64::from(original_width) * u64::from(height);
-                            let nratio = u64::from(width) * u64::from(original_height);
-
-                            let use_width = nratio <= ratio;
-                            let intermediate = if use_width {
-                                u64::from(original_height) * u64::from(width)
-                                    / u64::from(original_width)
-                            } else {
-                                u64::from(original_width) * u64::from(height)
-                                    / u64::from(original_height)
-                            };
-                            if use_width {
-                                if intermediate <= u64::from(u32::MAX) {
-                                    (width, intermediate as u32)
-                                } else {
-                                    (
-                                        (u64::from(width) * u64::from(u32::MAX) / intermediate)
-                                            as u32,
-                                        u32::MAX,
-                                    )
-                                }
-                            } else if intermediate <= u64::from(u32::MAX) {
-                                (intermediate as u32, height)
-                            } else {
-                                (
-                                    u32::MAX,
-                                    (u64::from(height) * u64::from(u32::MAX) / intermediate) as u32,
-                                )
-                            }
-                        };
-
-                        image.thumbnail_exact(exact_width, exact_height)
-                    };
-
-                    let mut thumbnail_bytes = Vec::new();
-                    thumbnail.write_to(
-                        &mut Cursor::new(&mut thumbnail_bytes),
-                        image::ImageFormat::Png,
-                    )?;
-
-                    // Save thumbnail in database so we don't have to generate it again next time
-                    self.upload_thumbnail(
-                        servername,
-                        media_id,
-                        filename.as_deref(),
-                        content_type.as_deref(),
-                        width,
-                        height,
-                        &thumbnail_bytes,
-                    )
-                    .await?;
-
-                    self.thumbnail_cache.insert(
-                        cache_key.clone(),
-                        CachedThumbnail {
-                            file: thumbnail_bytes.clone(),
-                            content_type: content_type.clone(),
-                            filename: filename.clone(),
-                            size: thumbnail_bytes.len() as u64,
-                            unauthenticated_access_permitted,
-                            inserted_at: Instant::now(),
-                        },
-                    );
-
-                    Ok(Some(FileMeta {
-                        content_disposition,
-                        content_type,
-                        file: thumbnail_bytes,
-                    }))
-                } else {
-                    // Couldn't parse file to generate thumbnail, likely not an image
-                    Err(Error::BadRequest(
+                // Read the dimensions from the image header alone; decoding
+                // only happens for originals that may actually be shrunk
+                // (see should_skip_decode), so a single huge upload can
+                // never balloon the heap of a small instance.
+                let header_dims = image::guess_format(&file).ok().and_then(|format| {
+                    let mut reader = image::io::Reader::new(Cursor::new(&file));
+                    reader.set_format(format);
+                    reader.into_dimensions().ok()
+                });
+                let Some((original_width, original_height)) = header_dims else {
+                    // Couldn't parse the image header, likely not an image
+                    return Err(Error::BadRequest(
                         ErrorKind::Unknown,
                         "Unable to generate thumbnail for the requested content (likely is not an image)",
-                    ))
+                    ));
+                };
+
+                if let Some(skip) =
+                    should_skip_decode((width, height), (original_width, original_height))
+                {
+                    if skip == SkipDecode::DecodeBudgetExceeded {
+                        warn!(
+                            "Not generating a thumbnail for {servername}/{media_id}: {original_width}x{original_height} original exceeds the {DECODE_BUDGET_BYTES} byte decode budget; serving the original"
+                        );
+                    }
+                    // Served as-is without decoding; nothing is cached so the
+                    // full-size bytes are not pinned in the thumbnail cache.
+                    return Ok(Some(FileMeta {
+                        content_disposition,
+                        content_type,
+                        file,
+                    }));
                 }
+
+                let Ok(image) = image::load_from_memory(&file) else {
+                    // Header parsed but the pixels could not be decoded
+                    return Err(Error::BadRequest(
+                        ErrorKind::Unknown,
+                        "Unable to generate thumbnail for the requested content (likely is not an image)",
+                    ));
+                };
+
+                let thumbnail = if crop {
+                    image.resize_to_fill(width, height, FilterType::CatmullRom)
+                } else {
+                    let (exact_width, exact_height) = {
+                        // Copied from image::dynimage::resize_dimensions
+                        let ratio = u64::from(original_width) * u64::from(height);
+                        let nratio = u64::from(width) * u64::from(original_height);
+
+                        let use_width = nratio <= ratio;
+                        let intermediate = if use_width {
+                            u64::from(original_height) * u64::from(width)
+                                / u64::from(original_width)
+                        } else {
+                            u64::from(original_width) * u64::from(height)
+                                / u64::from(original_height)
+                        };
+                        if use_width {
+                            if intermediate <= u64::from(u32::MAX) {
+                                (width, intermediate as u32)
+                            } else {
+                                (
+                                    (u64::from(width) * u64::from(u32::MAX) / intermediate) as u32,
+                                    u32::MAX,
+                                )
+                            }
+                        } else if intermediate <= u64::from(u32::MAX) {
+                            (intermediate as u32, height)
+                        } else {
+                            (
+                                u32::MAX,
+                                (u64::from(height) * u64::from(u32::MAX) / intermediate) as u32,
+                            )
+                        }
+                    };
+
+                    image.thumbnail_exact(exact_width, exact_height)
+                };
+
+                let mut thumbnail_bytes = Vec::new();
+                thumbnail.write_to(
+                    &mut Cursor::new(&mut thumbnail_bytes),
+                    image::ImageFormat::Png,
+                )?;
+
+                // Save thumbnail in database so we don't have to generate it again next time
+                self.upload_thumbnail(
+                    servername,
+                    media_id,
+                    filename.as_deref(),
+                    content_type.as_deref(),
+                    width,
+                    height,
+                    &thumbnail_bytes,
+                )
+                .await?;
+
+                self.thumbnail_cache.insert(
+                    cache_key.clone(),
+                    CachedThumbnail {
+                        file: thumbnail_bytes.clone(),
+                        content_type: content_type.clone(),
+                        filename: filename.clone(),
+                        size: thumbnail_bytes.len() as u64,
+                        unauthenticated_access_permitted,
+                        inserted_at: Instant::now(),
+                    },
+                );
+
+                Ok(Some(FileMeta {
+                    content_disposition,
+                    content_type,
+                    file: thumbnail_bytes,
+                }))
             } else {
                 Ok(None)
             }
@@ -1191,5 +1270,51 @@ mod tests {
         cache.insert(key("big"), cached(128));
 
         assert!(cache.get(&key("big")).is_none());
+    }
+
+    #[test]
+    fn skip_decode_when_target_not_smaller_than_original() {
+        // Existing behaviour: the original is served unchanged.
+        assert_eq!(
+            should_skip_decode((96, 96), (48, 48)),
+            Some(SkipDecode::TargetNotSmaller)
+        );
+        assert_eq!(
+            should_skip_decode((128, 64), (96, 64)),
+            Some(SkipDecode::TargetNotSmaller)
+        );
+        assert_eq!(
+            should_skip_decode((64, 128), (64, 96)),
+            Some(SkipDecode::TargetNotSmaller)
+        );
+    }
+
+    #[test]
+    fn skip_decode_when_original_exceeds_budget() {
+        // 8000×8000 RGBA ≈ 244 MiB > 96 MiB budget, target small enough.
+        assert_eq!(
+            should_skip_decode((96, 96), (8000, 8000)),
+            Some(SkipDecode::DecodeBudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn decode_allowed_within_budget() {
+        // A typical camera photo (~46 MiB RGBA) decodes as before.
+        assert_eq!(should_skip_decode((96, 96), (4032, 3024)), None);
+
+        // An original exactly at the budget still decodes...
+        let exact = (8192, 3072);
+        assert_eq!(
+            u64::from(exact.0) * u64::from(exact.1) * 4,
+            DECODE_BUDGET_BYTES
+        );
+        assert_eq!(should_skip_decode((96, 96), exact), None);
+
+        // ...but one row over the budget is skipped.
+        assert_eq!(
+            should_skip_decode((96, 96), (exact.0, exact.1 + 1)),
+            Some(SkipDecode::DecodeBudgetExceeded)
+        );
     }
 }
