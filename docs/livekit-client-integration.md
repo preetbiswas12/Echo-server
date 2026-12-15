@@ -38,7 +38,7 @@
 - **Media is E2EE**: a room key is generated client-side and shared between
   participants over the already-E2EE to-device channel; LiveKit Cloud and the
   Echo Server never see it.
-- Server/hostname: `https://echo-server-a4ae.onrender.com`
+- Server/hostname: `https://echo-server-jfgi.onrender.com`
 - LiveKit Cloud WS URL: `wss://echo-6n67ludd.livekit.cloud`
 
 ---
@@ -55,7 +55,7 @@ Content-Type: application/json
 
 ```json
 {
-  "room_id": "!roomid:echo-server-a4ae.onrender.com",
+  "room_id": "!roomid:echo-server-jfgi.onrender.com",
   "call_id": "the-call-id-from-m.call.invite"
 }
 ```
@@ -104,7 +104,7 @@ the native SDKs — Swift/Kotlin — have the same shape):
 ```ts
 import { Room, RoomEvent } from 'livekit-client';
 
-const res = await fetch('https://echo-server-a4ae.onrender.com/_matrix/client/unstable/org.echoserver.livekit/token', {
+const res = await fetch('https://echo-server-jfgi.onrender.com/_matrix/client/unstable/org.echoserver.livekit/token', {
   method: 'POST',
   headers: {
     'Authorization': `Bearer ${matrixAccessToken}`,
@@ -189,7 +189,7 @@ Authorization: Bearer <matrix_access_token>
 {
   "calls": [
     {
-      "room_id": "!roomid:echo-server-a4ae.onrender.com",
+      "room_id": "!roomid:echo-server-jfgi.onrender.com",
       "call_id": "call-id-from-signaling",
       "livekit_room": "call_d4eb5992...",
       "direction": "outgoing",
