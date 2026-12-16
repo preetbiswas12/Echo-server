@@ -26,7 +26,7 @@
        │                                                               │
        └──────────► wss://echo-6n67ludd.livekit.cloud ◄────────────────┘
                     (LiveKit Cloud relays all audio/video/data;
-                     E2EE room key never leaves the clients)
+                     media E2EE off by default in Echo builds — see §4)
 ```
 
 **Key principles:**
@@ -35,9 +35,11 @@
   — it rides the existing E2EE to-device event relay. The server never touches it.
 - The server only does three things: mint LiveKit tokens, receive signed
   LiveKit webhooks, serve encrypted call history.
-- **Media is E2EE**: a room key is generated client-side and shared between
-  participants over the already-E2EE to-device channel; LiveKit Cloud and the
-  Echo Server never see it.
+- **Media E2EE is OFF by default**: both Echo clients patch Element Call to
+  force `E2eeType.NONE`. Per-participant E2EE keys are bound to MSC4195
+  base64 identities, but this server mints 32-hex LiveKit identities, so keys
+  never match and every frame fails to decrypt (MissingKey) — see §4.
+  Call *signaling* still travels over the E2EE to-device channel.
 - Server/hostname: `https://echo-server-jfgi.onrender.com`
 - LiveKit Cloud WS URL: `wss://echo-6n67ludd.livekit.cloud`
 
@@ -115,7 +117,7 @@ const res = await fetch('https://echo-server-jfgi.onrender.com/_matrix/client/un
 const { access_token, url, room, identity } = await res.json();
 
 const lkRoom = new Room({
-  // E2EE config — see section 4
+  // no E2EE config — media encryption is off by default (see section 4)
 });
 await lkRoom.connect(url, access_token);
 await lkRoom.localParticipant.setMicrophoneEnabled(true);
@@ -132,7 +134,31 @@ Notes:
 
 ---
 
-## 4. E2EE media (required)
+## 4. E2EE media (off by default; SHARED_KEY password path)
+
+**Why off:** Element Call's per-participant E2EE keys are looked up by the
+participant's *backend identity*. matrix-js-sdk computes that as
+`unpadded-base64(sha256(JSON.stringify([user_id, member_id])))` (MSC4195),
+while this server mints `32 lowercase hex` identities (see §2). The keys are
+therefore installed under identities that no LiveKit participant ever has,
+every frame fails to decrypt (`MissingKey`), and the call carries no
+audio/video. Both Echo clients therefore patch Element Call's
+`useRoomEncryptionSystem` gate to a constant `E2eeType.NONE`, so
+`encryptMedia` is false and no key exchange happens at all.
+
+Media is sent unencrypted between LiveKit Cloud and the clients; call
+*signaling* (`m.call.*`) is unaffected and still rides the E2EE to-device
+relay.
+
+**If you ever need E2EE back**, fix the identity mismatch instead of
+re-enabling the gate blindly: either mint identities as
+`unpadded-base64(sha256(JSON.stringify([user_id, member_id])))` (reading
+`member_id` from the caller's `m.rtc.member` state event), or use the
+SHARED_KEY password flow below — `ExternalE2EEKeyProvider.setKey()` stores
+the key under a fixed `shared` slot with no identity binding, so it works
+regardless of identity format.
+
+### SHARED_KEY (room password) flow
 
 The room key is generated **client-side** and must never touch the server.
 
@@ -230,23 +256,23 @@ alone never creates history — no phantom calls.
 ```
 Caller                                  Callee
   │                                       │
-  │ 1. generate E2EE room key             │
+  │ 1. (media E2EE off — see §4)          │
   │ 2. POST /livekit/token {room_id,call_id}
   │    → {access_token,url,room,identity} │
   │ 3. send m.call.invite (to-device)     │
   │    content: call_id, sdp/offer,       │
-  │    livekit key (or separate m.call.key)
+  │    minimal call metadata              │
   │ ─────────────────────────────────────►│
   │                                       │ 4. POST /livekit/token (same call_id!)
   │                                       │    → own {access_token,url,room,...}
   │                                       │    (same `room` value as caller)
   │ 5. both connect to LiveKit Cloud with│
-  │    their tokens, set E2EE key         │
+  │    their tokens                       │
   │ 6. m.call.answer / candidates via     │
   │    to-device as before (or skipped if │
   │    using LiveKit's own SDP negotiation
   │    — see note below)                  │
-  │ 7. media flows LiveKit↔LiveKit, E2EE  │
+  │ 7. media flows LiveKit↔LiveKit, plain │
   │ 8. hangup → m.call.hangup;            │
   │    LiveKit disconnect → webhook       │
   │    room_finished → history row ends   │
@@ -262,7 +288,8 @@ Caller                                  Callee
   `m.call.invite` / `m.call.answer` / `m.call.hangup` as the *presence &
   lifecycle* signaling (so call state syncs across devices via the existing
   relay), but let LiveKit handle media negotiation internally. The invite/answer
-  content still carries the E2EE key + minimal metadata.
+  content still carries minimal metadata (media E2EE is off by default — see
+  §4; only re-add a key once the identity mismatch is fixed).
 
 Either way the server contract (§2–§5) is identical.
 
