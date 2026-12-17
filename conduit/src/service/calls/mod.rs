@@ -277,8 +277,10 @@ impl Service {
     /// webhooks, so a token that is never used leaves no trace.
     /// The LiveKit identity Element Call derives from a Matrix membership for the
     /// modern `url` transport: unpadded standard base64 of
-    /// `SHA256(JSON.stringify([user_id, member_id]))`. Minting this keeps the
-    /// server and Element Call on the same identity so media can be matched.
+    /// `SHA256(JSON.stringify([user_id, member_id]))`. Kept for clients that can
+    /// send `member_id`; the homeserver mints the opaque identity by default so
+    /// every participant (desktop included, which cannot send it) agrees.
+    #[allow(dead_code)]
     fn backend_identity(user_id: &UserId, member_id: &str) -> String {
         use sha2::Digest as _;
         let json = serde_json::json!([user_id.to_string(), member_id]).to_string();
@@ -291,17 +293,17 @@ impl Service {
         user_id: &UserId,
         room_id: &RoomId,
         call_id: Option<&str>,
-        member_id: Option<&str>,
+        _member_id: Option<&str>,
     ) -> Result<JoinToken> {
         let config = livekit_config()?;
         let master = decode_master_key(&config.master_key)?;
 
         let identifier = call_identifier(call_id, room_id);
         let room = derive_livekit_room(&identifier);
-        let identity = match member_id {
-            Some(member_id) => Self::backend_identity(user_id, member_id),
-            None => derive_identity(&master, &room, user_id),
-        };
+        // One identity for every client: the opaque derived form. Clients that
+        // accept it (the Android build does) match LiveKit participants to their
+        // Matrix members, so a desktop that cannot send `member_id` still lines up.
+        let identity = derive_identity(&master, &room, user_id);
 
         match self.db.get_call_routing(&room)? {
             None => {
