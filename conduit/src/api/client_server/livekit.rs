@@ -32,6 +32,13 @@ pub mod token {
         /// (one concurrent call per room).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub call_id: Option<String>,
+        /// The Matrix membership id of the calling participant, when the
+        /// client knows it. When present the homeserver mints the same
+        /// identity Element Call derives from the membership (the backend
+        /// identity its member view models match LiveKit participants
+        /// against), so media can be matched instead of failing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub member_id: Option<String>,
     }
 
     /// The LiveKit join details.
@@ -101,7 +108,7 @@ pub async fn livekit_token_route(
 
     let join = services()
         .calls
-        .mint_token(user_id, room_id, body.call_id.as_deref())?;
+        .mint_token(user_id, room_id, body.call_id.as_deref(), body.member_id.as_deref())?;
 
     Ok(token::Response {
         access_token: join.access_token,

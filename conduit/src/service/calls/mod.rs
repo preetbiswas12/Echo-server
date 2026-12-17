@@ -275,18 +275,33 @@ impl Service {
     /// becomes the call's direction reference) and records the second
     /// requester as the peer. History rows are only ever created from
     /// webhooks, so a token that is never used leaves no trace.
+    /// The LiveKit identity Element Call derives from a Matrix membership for the
+    /// modern `url` transport: unpadded standard base64 of
+    /// `SHA256(JSON.stringify([user_id, member_id]))`. Minting this keeps the
+    /// server and Element Call on the same identity so media can be matched.
+    fn backend_identity(user_id: &UserId, member_id: &str) -> String {
+        use sha2::Digest as _;
+        let json = serde_json::json!([user_id.to_string(), member_id]).to_string();
+        let digest = sha2::Sha256::digest(json.as_bytes());
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+    }
+
     pub fn mint_token(
         &self,
         user_id: &UserId,
         room_id: &RoomId,
         call_id: Option<&str>,
+        member_id: Option<&str>,
     ) -> Result<JoinToken> {
         let config = livekit_config()?;
         let master = decode_master_key(&config.master_key)?;
 
         let identifier = call_identifier(call_id, room_id);
         let room = derive_livekit_room(&identifier);
-        let identity = derive_identity(&master, &room, user_id);
+        let identity = match member_id {
+            Some(member_id) => Self::backend_identity(user_id, member_id),
+            None => derive_identity(&master, &room, user_id),
+        };
 
         match self.db.get_call_routing(&room)? {
             None => {
@@ -395,7 +410,14 @@ impl Service {
         let master = decode_master_key(&config.master_key)?;
         let identifier = call_identifier(None, room_id);
         let livekit_room = derive_livekit_room(&identifier);
-        let identity = derive_identity(&master, &livekit_room, user_id);
+        let derived = derive_identity(&master, &livekit_room, user_id);
+        // `member_id` is the LiveKit identity minted for this token; prefer it so
+        // delegations stay valid when minting uses the membership-derived hash.
+        let identity = if member_id == derived || member_id.len() != 32 {
+            member_id.to_owned()
+        } else {
+            derived
+        };
 
         let key = (
             room_id.to_owned(),
