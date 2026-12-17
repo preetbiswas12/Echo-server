@@ -118,6 +118,11 @@ impl Service {
             AuthData::Dummy(_) => {
                 uiaainfo.completed.push(AuthType::Dummy);
             }
+            AuthData::FallbackAcknowledgement(_) => {
+                // Session-only acknowledgement (spec: the server repeats
+                // the challenge). No stage is completed, so the flow check
+                // below re-sends the UIAA error.
+            }
             k => error!("type not supported: {:?}", k),
         }
 

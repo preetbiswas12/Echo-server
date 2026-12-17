@@ -289,6 +289,15 @@ pub async fn get_profile_route(
     body: Ruma<get_profile::v3::Request>,
 ) -> Result<get_profile::v3::Response> {
     if body.user_id.server_name() != services().globals.server_name() {
+        // With federation disabled a foreign profile can never be resolved;
+        // answer 404 like a missing local user instead of erroring out.
+        if !services().globals.allow_federation() {
+            return Err(Error::BadRequest(
+                ErrorKind::NotFound,
+                "Profile was not found.",
+            ));
+        }
+
         let response = services()
             .sending
             .send_federation_request(
@@ -325,6 +334,15 @@ pub async fn get_profile_field_route(
     body: Ruma<get_profile_field::v3::Request>,
 ) -> Result<get_profile_field::v3::Response> {
     if body.user_id.server_name() != services().globals.server_name() {
+        // With federation disabled a foreign profile can never be resolved;
+        // answer 404 like a missing local user instead of erroring out.
+        if !services().globals.allow_federation() {
+            return Err(Error::BadRequest(
+                ErrorKind::NotFound,
+                "Profile was not found.",
+            ));
+        }
+
         let response = services()
             .sending
             .send_federation_request(

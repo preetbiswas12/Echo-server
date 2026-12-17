@@ -536,6 +536,7 @@ fn routes(config: &Config) -> Router {
         .ruma_route(client_server::search_events_route)
         .ruma_route(client_server::turn_server_route)
         .ruma_route(client_server::livekit_token_route)
+        .ruma_route(client_server::delegate_delayed_leave_route)
         .ruma_route(client_server::update_delayed_event_route)
         .ruma_route(client_server::update_delayed_event_msc4140_route)
         .ruma_route(client_server::call_history_route)

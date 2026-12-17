@@ -127,7 +127,7 @@ impl Services {
             account_data: account_data::Service { db },
             admin: admin::Service::build(),
             key_backups: key_backups::Service { db },
-            calls: calls::Service { db },
+            calls: calls::Service::new(db),
             delayed_events: Arc::new(delayed_events::Service::new()),
             media: Arc::new(media::Service {
                 db,

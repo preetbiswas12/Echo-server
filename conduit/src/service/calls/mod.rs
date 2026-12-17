@@ -14,11 +14,18 @@ pub use data::{
     history_key, history_prefix, livekit_room_from_history_key, routing_key,
 };
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use conduit_config::LiveKitConfig;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use ruma::{RoomId, UserId, api::error::ErrorKind};
+use ruma::{
+    OwnedRoomId, OwnedUserId, RoomId, UserId,
+    api::error::ErrorKind,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -41,6 +48,37 @@ const WEBHOOK_CLOCK_SKEW_SECS: u64 = 10;
 
 pub struct Service {
     pub db: &'static dyn Data,
+    /// MSC4195 delayed-leave delegations this server currently manages:
+    /// restarted while the participant is connected to the SFU, sent as
+    /// soon as they (or the call room) go away.
+    delegated_leaves: Mutex<HashMap<DelegationKey, DelegatedLeave>>,
+}
+
+impl Service {
+    pub fn new(db: &'static dyn Data) -> Self {
+        Self {
+            db,
+            delegated_leaves: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// Identity of one MSC4195 delegation: the Matrix room, the SFU slot and
+/// participant identity, and the delegating user. At most one delegation
+/// per key — a new `delay_id` invalidates the previous one.
+type DelegationKey = (OwnedRoomId, String, String, OwnedUserId);
+
+struct DelegatedLeave {
+    /// The client's scheduled delayed `m.rtc.member` leave event.
+    delay_id: String,
+    /// LiveKit room the delegation applies to (matched against webhooks).
+    livekit_room: String,
+    /// Echo participant identity of the delegating user.
+    identity: String,
+    /// Whether LiveKit ever reported this participant connected; when
+    /// false, webhook-driven firing is skipped and the natural deadline
+    /// stays as the fallback.
+    seen_connected: bool,
 }
 
 /// A freshly minted LiveKit join token.
@@ -209,6 +247,26 @@ fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Takes a delegated delayed leave out of the queue and sends it
+/// immediately — MSC4195's server side of "fire on disconnect".
+fn fire_delegated_leave(delay_id: &str, user_id: &UserId, room_id: &RoomId) {
+    match services()
+        .delayed_events
+        .take_for_send(delay_id, user_id, Some(room_id))
+    {
+        Ok(pending) => {
+            tokio::spawn(async move {
+                if let Err(error) = services().delayed_events.fire_pending(pending).await {
+                    tracing::error!("Failed to send delegated delayed leave: {error}");
+                }
+            });
+        }
+        Err(error) => {
+            tracing::warn!("Failed to take delegated delayed leave: {error}");
+        }
+    }
+}
+
 impl Service {
     /// Mints a LiveKit access token for `user_id` to join the 1:1 call
     /// identified by `call_id` (from `m.call.*` signaling) in `room_id`.
@@ -298,6 +356,158 @@ impl Service {
             identity,
             expires_at,
         })
+    }
+
+    /// Registers an MSC4195 delayed-leave delegation: this server takes
+    /// over the caller's scheduled delayed `m.rtc.member` leave event —
+    /// restarting it while LiveKit reports the participant connected and
+    /// sending it as soon as they disconnect (or the call room closes).
+    ///
+    /// `url` must be this homeserver's own LiveKit SFU and `delay_id` must
+    /// be a delayed event the caller scheduled in `room_id`, otherwise the
+    /// request is rejected with `M_INVALID_PARAM` (MSC4195).
+    pub fn delegate_delayed_leave(
+        &self,
+        user_id: &UserId,
+        room_id: &RoomId,
+        url: &str,
+        slot_id: &str,
+        member_id: &str,
+        delay_id: &str,
+    ) -> Result<()> {
+        let config = livekit_config()?;
+        if url != config.url {
+            return Err(Error::BadRequest(
+                ErrorKind::InvalidParam,
+                "url is not one of this homeserver's LiveKit SFUs",
+            ));
+        }
+
+        services()
+            .delayed_events
+            .ensure_owned(delay_id, user_id, Some(room_id))
+            .map_err(|_| {
+                Error::BadRequest(ErrorKind::InvalidParam, "Delayed event not found")
+            })?;
+
+        // Derive the SFU room/identity exactly like mint_token so webhook
+        // participant events can be matched against this delegation.
+        let master = decode_master_key(&config.master_key)?;
+        let identifier = call_identifier(None, room_id);
+        let livekit_room = derive_livekit_room(&identifier);
+        let identity = derive_identity(&master, &livekit_room, user_id);
+
+        let key = (
+            room_id.to_owned(),
+            slot_id.to_owned(),
+            member_id.to_owned(),
+            user_id.to_owned(),
+        );
+
+        let mut registry = self
+            .delegated_leaves
+            .lock()
+            .expect("delegated leaves mutex poisoned");
+
+        // Single delegation per key: a new delay id invalidates the old
+        // one, so stop managing the previous delayed event.
+        if let Some(previous) = registry.remove(&key)
+            && previous.delay_id != delay_id
+        {
+            if let Err(error) = services()
+                .delayed_events
+                .cancel(&previous.delay_id, user_id, Some(room_id))
+            {
+                tracing::debug!("Could not cancel superseded delayed leave: {error}");
+            }
+        }
+
+        registry.insert(
+            key,
+            DelegatedLeave {
+                delay_id: delay_id.to_owned(),
+                livekit_room,
+                identity,
+                seen_connected: false,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// MSC4195 bookkeeping for participant webhooks: restarts the
+    /// delegated delayed leave while the participant is connected and
+    /// sends it as soon as they leave.
+    fn sync_delegated_leave(
+        &self,
+        event_name: &str,
+        routing: &CallRouting,
+        livekit_room: &str,
+        identity: &str,
+        user_id: &UserId,
+    ) {
+        let mut registry = self
+            .delegated_leaves
+            .lock()
+            .expect("delegated leaves mutex poisoned");
+
+        let Some(key) = registry
+            .iter()
+            .find(|(_, entry)| entry.livekit_room == livekit_room && entry.identity == identity)
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+
+        match event_name {
+            "participant_joined" => {
+                let entry = registry.get_mut(&key).expect("key just found");
+                if let Err(error) = services().delayed_events.restart(
+                    &entry.delay_id,
+                    user_id,
+                    Some(&routing.room_id),
+                ) {
+                    tracing::warn!("Failed to restart delegated delayed leave: {error}");
+                    registry.remove(&key);
+                } else {
+                    entry.seen_connected = true;
+                }
+            }
+            "participant_left" | "participant_connection_aborted" => {
+                let Some(entry) = registry.remove(&key) else {
+                    return;
+                };
+                // Never observed connected (e.g. aborted during join):
+                // leave the client's natural deadline as the fallback.
+                if entry.seen_connected {
+                    fire_delegated_leave(&entry.delay_id, user_id, &routing.room_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// MSC4195: sends every delegated delayed leave belonging to a call
+    /// room once LiveKit reports the room finished.
+    fn fire_room_delegated_leaves(&self, routing: &CallRouting, livekit_room: &str) {
+        let mut registry = self
+            .delegated_leaves
+            .lock()
+            .expect("delegated leaves mutex poisoned");
+
+        let stale: Vec<DelegationKey> = registry
+            .iter()
+            .filter(|(_, entry)| entry.livekit_room == livekit_room)
+            .map(|(key, _)| key.clone())
+            .collect();
+
+        for key in stale {
+            let Some(entry) = registry.remove(&key) else {
+                continue;
+            };
+            let user_id: &UserId = &key.3;
+            fire_delegated_leave(&entry.delay_id, user_id, &routing.room_id);
+        }
     }
 
     /// Processes a verified LiveKit webhook event into encrypted call
@@ -392,6 +602,10 @@ impl Service {
                     return Ok(());
                 };
 
+                // MSC4195: restart (on join) or fire (on leave) the
+                // participant's delegated delayed leave.
+                self.sync_delegated_leave(event_name, &routing, room, identity, user);
+
                 let reason = (event_name == "participant_connection_aborted")
                     .then(|| "connection_aborted".to_owned());
 
@@ -426,6 +640,9 @@ impl Service {
             }
             "room_finished" => {
                 self.db.finish_history_rows(room, &participants, at)?;
+                // The call is over: send every delegated delayed leave so
+                // no membership lingers past the SFU room.
+                self.fire_room_delegated_leaves(&routing, room);
             }
             // Track, egress, ingress and agent events carry no call metadata.
             _ => {}

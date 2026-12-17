@@ -95,6 +95,18 @@ impl Service {
         }
     }
 
+    /// Checks that `delay_id` exists and was scheduled by `sender` (and,
+    /// when given, in `room_id`) without consuming or restarting it.
+    pub fn ensure_owned(
+        &self,
+        delay_id: &str,
+        sender: &UserId,
+        room_id: Option<&RoomId>,
+    ) -> Result<()> {
+        let pending = self.pending.lock().unwrap();
+        Self::check_owned(&pending, delay_id, sender, room_id)
+    }
+
     pub fn cancel(&self, delay_id: &str, sender: &UserId, room_id: Option<&RoomId>) -> Result<()> {
         let mut pending = self.pending.lock().unwrap();
         Self::check_owned(&pending, delay_id, sender, room_id)?;

@@ -112,6 +112,64 @@ pub async fn livekit_token_route(
     })
 }
 
+pub mod delegate_delayed_leave {
+    use ruma::{
+        OwnedRoomId,
+        api::{auth_scheme::AccessToken, metadata, request, response},
+    };
+
+    metadata! {
+        method: POST,
+        rate_limited: true,
+        authentication: AccessToken,
+        history: {
+            unstable => "/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave",
+        }
+    }
+
+    /// Delegate management of the caller's delayed `m.rtc.member` leave
+    /// event to the homeserver (MSC4195).
+    #[request]
+    pub struct Request {
+        /// LiveKit websocket URL of the SFU the caller joined.
+        pub url: String,
+        /// The Matrix room the call takes place in.
+        pub room_id: OwnedRoomId,
+        /// The LiveKit slot (connection) id.
+        pub slot_id: String,
+        /// The LiveKit participant identity (opaque to the server).
+        pub member_id: String,
+        /// The `delay_id` of the caller's delayed leave event.
+        pub delay_id: String,
+    }
+
+    #[response]
+    pub struct Response {}
+}
+
+/// # `POST /_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave`
+///
+/// Takes over restart/firing of the authenticated user's delayed leave
+/// event for an SFU connection (MSC4195): the server restarts the timer
+/// while LiveKit reports the participant connected and sends the leave
+/// event as soon as they disconnect (or the call room closes). Requires
+/// the delayed event to already be scheduled by the caller in the room.
+#[conduit_macros::rate_limiting(ClientRestriction::SendEvent)]
+pub async fn delegate_delayed_leave_route(
+    body: Ruma<delegate_delayed_leave::Request>,
+) -> Result<delegate_delayed_leave::Response> {
+    services().calls.delegate_delayed_leave(
+        &body.sender.user_id,
+        &body.room_id,
+        &body.url,
+        &body.slot_id,
+        &body.member_id,
+        &body.delay_id,
+    )?;
+
+    Ok(delegate_delayed_leave::Response {})
+}
+
 /// # `GET /_matrix/client/unstable/org.echoserver.livekit/call_history`
 ///
 /// Returns the authenticated user's call history (decrypted server-side),
